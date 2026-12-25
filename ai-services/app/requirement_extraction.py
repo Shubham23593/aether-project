@@ -1,8 +1,10 @@
 import re
 import logging
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
+from threading import Lock
 from typing import TypeVar
 
 from google.genai import types
@@ -10,7 +12,7 @@ from pydantic import BaseModel
 
 from app.document_processing.chunker import chunk_text
 from app.document_processing.cleaner import clean_text
-from app.gemini_client import get_gemini_client
+from app.gemini_client import generate_content_with_fallback, get_gemini_client
 from app.local_requirements import extract_local, local_relationships
 from app.embeddings.embedding_service import embeddings_if_loaded
 from app.schemas import (
@@ -31,6 +33,7 @@ from app.schemas import (
 T = TypeVar("T", bound=BaseModel)
 logger = logging.getLogger("uvicorn.error")
 usage: ContextVar[dict | None] = ContextVar("extraction_usage", default=None)
+_usage_lock = Lock()
 
 
 class StructuredOutputError(RuntimeError):
@@ -59,28 +62,36 @@ class RequirementCandidate:
 def generate_structured(prompt: str, schema: type[T]) -> T:
     counters = usage.get()
     if counters is not None:
-        counters["calls"] += 1
+        with _usage_lock:
+            counters["calls"] += 1
+    config = types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=0,
+        max_output_tokens=8192,
+    )
     try:
-        response = get_gemini_client().models.generate_content(
-            model="gemini-2.5-flash",
+        response = generate_content_with_fallback(
+            client=get_gemini_client(),
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=schema,
-                temperature=0,
-                max_output_tokens=8192,
-            ),
+            config=config,
         )
     except Exception as error:
-        logger.error("Gemini structured request failed: schema=%s type=%s code=%s",
-                     schema.__name__, type(error).__name__, getattr(error, "code", None))
+        logger.error(
+            "Gemini structured request failed: schema=%s type=%s code=%s",
+            schema.__name__,
+            type(error).__name__,
+            getattr(error, "code", None),
+        )
         raise
 
+    assert response is not None
     if counters is not None and response.usage_metadata:
         metadata = response.usage_metadata
-        counters["input_tokens"] += getattr(metadata, "prompt_token_count", 0) or 0
-        counters["output_tokens"] += getattr(metadata, "candidates_token_count", 0) or 0
-        counters["thinking_tokens"] += getattr(metadata, "thoughts_token_count", 0) or 0
+        with _usage_lock:
+            counters["input_tokens"] += getattr(metadata, "prompt_token_count", 0) or 0
+            counters["output_tokens"] += getattr(metadata, "candidates_token_count", 0) or 0
+            counters["thinking_tokens"] += getattr(metadata, "thoughts_token_count", 0) or 0
 
     try:
         if response.parsed is not None:
@@ -386,26 +397,8 @@ SOURCE CHUNKS:
     return assessed, statements
 
 
-def _source(chunk: SourceChunk) -> RequirementSource:
-    return RequirementSource(document_id=chunk.document_id, document_name=chunk.document_name,
-                             page=chunk.page, section=chunk.section)
-
-
-def _assessed_candidate(draft, source: RequirementSource, index: int):
-    candidate_id = f"CAND-{index:04d}"
-    candidate = RequirementCandidate(candidate_id, draft.description.strip(), draft.supporting_text.strip(), source)
-    classification = CandidateClassification(
-        candidate_id=candidate_id, requirement_type=draft.requirement_type,
-        primary_category=draft.primary_category, tags=draft.tags,
-        priority=draft.priority, confidence=draft.confidence,
-    )
-    review = CandidateQualityReview(candidate_id=candidate_id, quality=draft.quality, suggestions=draft.suggestions)
-    return candidate, classification, review
-
-
 def _extract_assessed(chunks: list[SourceChunk]):
-    assessed = []
-    statements = []
+    segments: list[tuple[str, object]] = []
     pending: list[SourceChunk] = []
 
     def process(batch: list[SourceChunk]):
@@ -424,19 +417,18 @@ def _extract_assessed(chunks: list[SourceChunk]):
 
     def flush():
         if pending:
-            items, other = process(pending)
-            assessed.extend(items)
-            statements.extend(other)
+            segments.append(("remote", list(pending)))
             pending.clear()
 
+    counters = usage.get()
     for chunk in chunks:
         drafts, other, uncertain = extract_local(chunk.text, chunk.section)
         if chunk.after and drafts and not chunk.text.rstrip().endswith((".", "!", "?")):
             uncertain = True
-        counters = usage.get()
         if counters is not None:
             key = "review_chunks" if uncertain else "local_chunks"
-            counters[key] = counters.get(key, 0) + 1
+            with _usage_lock:
+                counters[key] = counters.get(key, 0) + 1
         if uncertain:
             if pending and (len(pending) >= 3 or sum(len(c.text) for c in pending) + len(chunk.text) > 7500):
                 flush()
@@ -444,10 +436,35 @@ def _extract_assessed(chunks: list[SourceChunk]):
             continue
         flush()
         source = _source(chunk)
-        assessed.extend(_assessed_candidate(draft, source, index + 1) for index, draft in enumerate(drafts))
-        statements.extend(OtherStatement(statement_type=kind, text=text, supporting_text=quote, source=source)
-                          for kind, text, quote in other)
+        local_assessed = [_assessed_candidate(draft, source, index + 1) for index, draft in enumerate(drafts)]
+        local_other = [OtherStatement(statement_type=kind, text=text, supporting_text=quote, source=source)
+                       for kind, text, quote in other]
+        segments.append(("local", (local_assessed, local_other)))
     flush()
+
+    remote_batches = [payload for kind, payload in segments if kind == "remote"]
+    if len(remote_batches) > 1:
+        def run_in_worker(batch: list[SourceChunk]):
+            token = usage.set(counters)
+            try:
+                return process(batch)
+            finally:
+                usage.reset(token)
+
+        with ThreadPoolExecutor(max_workers=min(2, len(remote_batches))) as pool:
+            remote_results = list(pool.map(run_in_worker, remote_batches))
+    elif remote_batches:
+        remote_results = [process(remote_batches[0])]  # type: ignore[arg-type]
+    else:
+        remote_results = []
+
+    assessed = []
+    statements = []
+    remote_iter = iter(remote_results)
+    for kind, payload in segments:
+        items, other = next(remote_iter) if kind == "remote" else payload  # type: ignore[misc]
+        assessed.extend(items)
+        statements.extend(other)
 
     candidates, classifications, reviews = [], {}, {}
     for index, (candidate, classification, review) in enumerate(assessed, 1):

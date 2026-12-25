@@ -1,5 +1,5 @@
 
-from app.gemini_client import get_gemini_client
+from app.gemini_client import generate_content_with_fallback, get_gemini_client
 from app.rag.prompt import build_rag_prompt
 from app.retrieval.vector_search import search_similar_chunks
 import asyncio
@@ -13,13 +13,12 @@ def generate_answer(question: str, context: str) -> str:
     prompt = build_rag_prompt(question, context)
 
     try:
-        client = get_gemini_client()
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt
+        response = generate_content_with_fallback(
+            client=get_gemini_client(),
+            contents=prompt,
         )
 
-        answer = response.text
+        answer = response.text if response is not None else None
 
         if not answer:
             raise ValueError("Gemini returned an empty response")

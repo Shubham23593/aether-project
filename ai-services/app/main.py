@@ -27,6 +27,7 @@ from app.schemas import (
 from app.requirement_extraction import run_requirement_extraction
 
 load_dotenv()
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 logger = logging.getLogger("uvicorn.error")
 service_name = os.getenv("AI_SERVICE_NAME", "Aether AI Service")
@@ -122,6 +123,8 @@ async def extract_requirements(
         )
         if getattr(error, "code", None) == 429:
             raise HTTPException(status_code=429, detail="Gemini rate limit or quota exceeded. Check AI Studio usage and retry later.") from error
+        if getattr(error, "code", None) == 503:
+            raise HTTPException(status_code=503, detail="Gemini is temporarily overloaded (503). Retry shortly.") from error
         raise HTTPException(status_code=502, detail="Requirement extraction failed. Check the AI service and retry.") from error
     finally:
         for upload in files:

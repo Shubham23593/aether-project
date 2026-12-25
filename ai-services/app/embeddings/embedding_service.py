@@ -52,6 +52,15 @@ def generate_embedding(
     return generate_embeddings([text], task=task)[0]
 
 
+def embeddings_if_loaded(
+    texts: list[str], task: Literal["query", "passage"] = "passage"
+) -> list[list[float]] | None:
+    """Return embeddings only when the embedding model is already cached in memory."""
+    if not texts or _get_model.cache_info().currsize == 0:
+        return None
+    return generate_embeddings(texts, task=task)
+
+
 # Calculate cosine similarity
 def calculate_similarity(
     embedding1: list[float],

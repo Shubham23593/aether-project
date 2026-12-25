@@ -1,9 +1,11 @@
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from app.document_processing.chunker import chunk_text
+from app.gemini_client import DEFAULT_GEMINI_MODEL, get_gemini_model
 from app.requirement_extraction import (
     SourceChunk, RequirementCandidate, StructuredOutputError,
     _extract_assessed, _make_source_chunks, _analyze_relationships,
@@ -54,16 +56,49 @@ class ExtractionTests(unittest.TestCase):
         response = SimpleNamespace(parsed=parsed, text=None,
             usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=5, thoughts_token_count=0))
         counters = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0}
+        captured_models = []
+
+        def fake_generate(**kwargs):
+            captured_models.append(kwargs["model"])
+            return response
+
         token = usage.set(counters)
         try:
-            client = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kwargs: response))
-            with patch("app.requirement_extraction.get_gemini_client", return_value=client) as call:
+            client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate))
+            with patch("app.gemini_client._model_cooldowns", {}), patch.dict(
+                os.environ, {"GEMINI_MODEL": ""}, clear=False
+            ), patch("app.requirement_extraction.get_gemini_client", return_value=client) as call:
                 result = generate_structured("Extract", AssessedExtractionResponse)
         finally:
             usage.reset(token)
         self.assertEqual(result.processed_chunk_ids, [0])
+        self.assertEqual(captured_models, [DEFAULT_GEMINI_MODEL])
+        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-flash-lite-latest")
+        with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-custom-test"}, clear=False):
+            self.assertEqual(get_gemini_model(), "gemini-custom-test")
         call.assert_called_once()
         self.assertEqual(counters, {"calls": 1, "input_tokens": 10, "output_tokens": 5, "thinking_tokens": 0})
+
+    def test_gemini_structured_falls_back_on_503(self):
+        parsed = AssessedExtractionResponse(processedChunkIds=[0], candidates=[], otherStatements=[])
+        response = SimpleNamespace(parsed=parsed, text=None, usage_metadata=None)
+        attempts = []
+
+        def fake_generate(**kwargs):
+            attempts.append(kwargs["model"])
+            if len(attempts) == 1:
+                err = RuntimeError("overloaded")
+                err.code = 503
+                raise err
+            return response
+
+        client = SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate))
+        with patch("app.gemini_client._model_cooldowns", {}), patch(
+            "app.requirement_extraction.get_gemini_client", return_value=client
+        ):
+            result = generate_structured("Extract", AssessedExtractionResponse)
+        self.assertEqual(result.processed_chunk_ids, [0])
+        self.assertEqual(attempts, ["gemini-flash-lite-latest", "gemini-3.5-flash-lite"])
 
     def test_batches_and_verifies_source_evidence(self):
         chunks = [SourceChunk(f"The above process must finish quickly. item {i}", "doc", "spec", i, None) for i in range(4)]
