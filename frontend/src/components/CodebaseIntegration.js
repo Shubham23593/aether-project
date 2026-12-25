@@ -2,12 +2,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { apiRequest } from "../lib/api";
+import { useToast } from "./ToastProvider";
 import Icon from "./Icon";
 import CodebaseIntelligence from "./CodebaseIntelligence";
 
 const notices = {
   connected: "GitHub authorization completed. Select a repository to link it.",
-  pending: "GitHub installation received. An Aether administrator must verify ownership before repositories become available.",
+  pending: "GitHub installation received. Approve ownership once using the command below, then refresh.",
   failed: "GitHub connection failed. Check the App settings and try again.",
   cancelled: "GitHub authorization was cancelled.",
   expired: "The GitHub session expired. Start again.",
@@ -15,7 +16,8 @@ const notices = {
   permissions: "The GitHub App needs Contents read permission. Update the installation permissions and try again."
 };
 
-export default function CodebaseIntegration({ projectId }) {
+export default function CodebaseIntegration({ projectId, userId = "", onConnectionChange, onStatusChange }) {
+  const toast = useToast();
   const [connection, setConnection] = useState(null);
   const [loading, setLoading] = useState(true);
   const [selecting, setSelecting] = useState(false);
@@ -25,6 +27,7 @@ export default function CodebaseIntegration({ projectId }) {
   const [pending, setPending] = useState(0);
   const [registering, setRegistering] = useState(false);
   const [installationId, setInstallationId] = useState("");
+  const [lastRegisteredId, setLastRegisteredId] = useState("");
   const [selected, setSelected] = useState(null);
   const [branches, setBranches] = useState([]);
   const [branch, setBranch] = useState("");
@@ -40,7 +43,8 @@ export default function CodebaseIntegration({ projectId }) {
   const loadConnection = useCallback(async () => {
     const result = await apiRequest("/github/project/" + projectId);
     setConnection(result.data);
-  }, [projectId]);
+    onConnectionChange?.(result.data);
+  }, [projectId, onConnectionChange]);
 
   useEffect(() => {
     let active = true;
@@ -50,8 +54,14 @@ export default function CodebaseIntegration({ projectId }) {
       .then(async (result) => {
         if (!active) return;
         setConnection(result.data);
+        onConnectionChange?.(result.data);
         if (outcome) {
-          setMessage(notices[outcome] || "GitHub connection could not be completed.");
+          const notice = notices[outcome] || "GitHub connection could not be completed.";
+          setMessage(notice);
+          if (outcome === "connected") toast.success("GitHub ready", notice);
+          else if (outcome === "pending") toast.info("Approval required", notice);
+          else toast.warning("GitHub notice", notice);
+
           if (outcome === "connected" || outcome === "pending") {
             setSelecting(true);
             const reposResult = await apiRequest("/github/repositories");
@@ -68,14 +78,16 @@ export default function CodebaseIntegration({ projectId }) {
       .catch((err) => { if (active) setError(err.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [projectId]);
+  }, [projectId, onConnectionChange, toast]);
 
   async function run(action) {
     setBusy(true);
     setError("");
     setMessage("");
-    try { await action(); } catch (err) { setError(err.message); }
-    finally { setBusy(false); }
+    try { await action(); } catch (err) {
+      setError(err.message);
+      toast.error("GitHub error", err.message);
+    } finally { setBusy(false); }
   }
 
   function authorize() {
@@ -88,17 +100,23 @@ export default function CodebaseIntegration({ projectId }) {
   function registerExisting(event) {
     event.preventDefault();
     const id = Number(installationId);
-    if (!Number.isSafeInteger(id) || id <= 0) { setError("Enter a valid installation ID."); return; }
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      const msg = "Enter a valid numeric installation ID.";
+      setError(msg); toast.warning("Invalid ID", msg); return;
+    }
     void run(async () => {
       const result = await apiRequest("/github/install/existing", {
         method: "POST", body: JSON.stringify({ projectId, installationId: id })
       });
+      setLastRegisteredId(String(id));
       setRegistering(false);
       setInstallationId("");
       await fetchRepos(1, "");
-      setMessage(result.data.status === "pending"
-        ? "Installation registered for ownership verification."
-        : "Installation is ready.");
+      const msg = result.data.status === "pending"
+        ? "Installation registered! Approve ownership using the PowerShell command below, then click Refresh."
+        : "Installation is ready. Choose a repository below.";
+      setMessage(msg);
+      toast.info("Installation registered", msg);
     });
   }
 
@@ -109,7 +127,9 @@ export default function CodebaseIntegration({ projectId }) {
     setMoreRepos(result.data.hasMore);
     setPending(result.data.pending || 0);
     setAppliedSearch(query);
-    if (!result.data.repositories.length && page === 1 && !result.data.pending) setMessage("No accessible repositories. Check the App installation and selected repository access.");
+    if (!result.data.repositories.length && page === 1 && !result.data.pending) {
+      setMessage("No accessible repositories yet. Make sure the GitHub App is installed and has access to your repository.");
+    }
   }
 
   function openSelector() {
@@ -148,29 +168,53 @@ export default function CodebaseIntegration({ projectId }) {
       await loadConnection();
       setSelecting(false);
       setSelected(null);
-      setMessage("Repository connected.");
+      setMessage("Repository connected!");
+      toast.success("Repository connected!", "Now click 'Start Codebase Analysis' below.");
     });
   }
 
   function disconnect() {
-    if (!window.confirm("Disconnect this repository from the Aether project?")) return;
+    if (!window.confirm("Disconnect this repository from the Aether project? Its Codebase Graph in Neo4j will be removed.")) return;
     void run(async () => {
       await apiRequest("/github/project/" + projectId, { method: "DELETE" });
       await loadConnection();
+      onStatusChange?.(null);
       setSelecting(false);
       setMessage("Repository disconnected.");
+      toast.info("Repository disconnected");
     });
   }
 
-  const filtered = repos;
+  async function copyCommand(command) {
+    try {
+      await navigator.clipboard.writeText(command);
+      toast.success("Command copied!", "Paste and run it inside the backend folder in PowerShell.");
+    } catch {
+      toast.warning("Copy manually", "Select the command text and press Ctrl+C.");
+    }
+  }
+
+  const approvalCommand = `npx tsx scripts/github-app.ts approve ${userId || "YOUR_USER_ID"} ${lastRegisteredId || "YOUR_INSTALLATION_ID"} --confirm-ownership`;
+
   return <section className="project-section" id="codebase">
+    <div className="phase-section-label">
+      <span className="phase-badge">PHASE 3</span>
+      <div>
+        <h2>GitHub Repository &amp; Codebase Analysis</h2>
+        <p>Connect your project&rsquo;s GitHub code so Aether can build a Codebase Graph and link functions to your approved requirements.</p>
+      </div>
+    </div>
+
     <article className="workspace-card codebase-card">
       <div className="card-heading">
-        <div><p className="eyebrow">CODEBASE INTEGRATION</p><h2><Icon name="github" size={21} />{connection ? connection.fullName : "Connect Your Codebase"}</h2>
-          <p>Connect a GitHub repository to help Aether understand your implementation and build its Codebase Graph.</p>
+        <div>
+          <p className="eyebrow">STEP 3A · CONNECT REPOSITORY</p>
+          <h2><Icon name="github" size={21} />{connection ? connection.fullName : "Connect Your Codebase"}</h2>
+          <p>{connection ? "Connected! Use Step 3B below to analyze code and review requirement links." : "Link a GitHub repository (read-only access — Aether never modifies your code)."}</p>
         </div>
-        <span className="status-pill">{connection ? "Connected" : "Not Connected"}</span>
+        <span className={`status-pill ${connection ? "pill-ok" : "pill-muted"}`}>{connection ? "Connected" : "Not connected"}</span>
       </div>
+
       {loading ? <p role="status">Loading connection…</p> : <>
         {connection && !selecting && <>
           <dl className="codebase-meta">
@@ -179,59 +223,95 @@ export default function CodebaseIntegration({ projectId }) {
             <div><dt>Branch</dt><dd>{connection.selectedBranch}</dd></div>
             <div><dt>Visibility</dt><dd>{connection.visibility}</dd></div>
             <div><dt>Connected</dt><dd>{new Date(connection.connectedAt).toLocaleString()}</dd></div>
-            <div><dt>Last sync</dt><dd>{connection.lastSyncedAt ? new Date(connection.lastSyncedAt).toLocaleString() : "Not synced yet"}</dd></div>
+            <div><dt>Last analyzed</dt><dd>{connection.lastSyncedAt ? new Date(connection.lastSyncedAt).toLocaleString() : "Not analyzed yet"}</dd></div>
           </dl>
           <div className="codebase-actions">
             <button className="button-secondary" disabled={busy} onClick={openSelector}>Change repository</button>
             <button className="button-secondary" disabled={busy} onClick={disconnect}>Disconnect repository</button>
           </div>
         </>}
-        {!connection && !selecting && <div className="codebase-actions">
-          <button className="button-teal" disabled={busy} onClick={() => authorize()}><Icon name="github" size={16} />Connect GitHub</button>
-          <button className="button-secondary" disabled={busy} onClick={openSelector}>Select from connected GitHub</button>
-        </div>}
+
+        {!connection && !selecting && <>
+          <div className="gh-choice-grid">
+            <div className="gh-choice-box">
+              <strong>First time connecting?</strong>
+              <p>Opens GitHub so you can install the Aether GitHub App and grant read-only access to your repo.</p>
+              <button className="button-teal" disabled={busy} onClick={() => authorize()}><Icon name="github" size={16} /> Connect GitHub (Install App)</button>
+            </div>
+            <div className="gh-choice-box">
+              <strong>Already installed on GitHub?</strong>
+              <p>Pick your repository directly from your connected GitHub App or register its existing Installation ID.</p>
+              <button className="button-secondary" disabled={busy} onClick={openSelector}><Icon name="link" size={15} /> Select from connected GitHub</button>
+            </div>
+          </div>
+        </>}
+
         {selecting && <div className="repo-selector">
           <div className="codebase-actions">
-            <button className="button-secondary" disabled={busy} onClick={() => authorize()}>Install GitHub App</button>
-            <button className="button-secondary" disabled={busy} onClick={() => setRegistering(!registering)}>Register existing installation</button>
+            <button className="button-secondary" disabled={busy} onClick={() => authorize()}>Install GitHub App (new)</button>
+            <button className="button-secondary" disabled={busy} onClick={() => setRegistering(!registering)}>{registering ? "Hide ID form" : "Register existing installation ID"}</button>
             <button className="button-secondary" disabled={busy} onClick={() => setSelecting(false)}>Cancel</button>
           </div>
-          {registering && <form className="codebase-actions" onSubmit={registerExisting}>
-            <input aria-label="GitHub installation ID" type="number" min="1" required placeholder="Installation ID" value={installationId} onChange={(event) => setInstallationId(event.target.value)} />
-            <button className="button-secondary" disabled={busy}>Register</button>
-          </form>}
+
+          {registering && <div className="guide-inline">
+            <Icon name="info" size={16} />
+            <div>
+              <p><b>How to find your Installation ID:</b> Open GitHub → Settings → Applications → Installed GitHub Apps → Configure Aether. Look at the URL number: <code>github.com/settings/installations/<b>12345678</b></code>.</p>
+              <form className="codebase-actions" style={{ marginBottom: 0 }} onSubmit={registerExisting}>
+                <input aria-label="GitHub installation ID" type="number" min="1" required placeholder="e.g. 197277961" value={installationId} onChange={(event) => setInstallationId(event.target.value)} />
+                <button className="button-teal" disabled={busy}>Register ID</button>
+              </form>
+            </div>
+          </div>}
+
           <h3>Select a repository</h3>
-          {pending > 0 && <p role="status">Installation ownership verification is pending. Refresh after an administrator approves it.</p>}
+          {pending > 0 && <div className="pending-approval-box" role="status">
+            <strong>Approval needed ({pending} pending installation{pending === 1 ? "" : "s"})</strong>
+            <p>For security, run this command once in your <code>backend</code> PowerShell terminal (use <code>npx tsx</code>, not <code>npm run</code>, because npm drops the flag on Windows):</p>
+            <div className="cmd-copy-row">
+              <code>{approvalCommand}</code>
+              <button type="button" className="button-secondary" onClick={() => copyCommand(approvalCommand)}>Copy</button>
+            </div>
+            <small>After approving, click <b>Refresh repositories</b> below.</small>
+          </div>}
+
           <form className="codebase-actions" onSubmit={(event) => { event.preventDefault(); setSelected(null); void run(() => fetchRepos(1, search.trim())); }}>
-            <input aria-label="Search repositories" placeholder="Search repositories" maxLength={100} value={search} onChange={(event) => setSearch(event.target.value)} />
+            <input aria-label="Search repositories" placeholder="Search repositories by name" maxLength={100} value={search} onChange={(event) => setSearch(event.target.value)} />
             <button className="button-secondary" disabled={busy}>Search</button>
           </form>
-          <button className="text-link" disabled={busy} onClick={() => { setSelected(null); setSearch(""); void run(() => fetchRepos(1, "")); }}>Refresh repositories</button>
+          <button className="text-link" disabled={busy} onClick={() => { setSelected(null); setSearch(""); void run(() => fetchRepos(1, "")); }}><Icon name="refresh" size={14} /> Refresh repositories</button>
+
           <div className="repo-list">
-            {filtered.map((repo) => <button key={repo.installationId + ":" + repo.repositoryId} className={"repo-item" + (selected?.repositoryId === repo.repositoryId ? " chosen" : "")} disabled={busy} onClick={() => chooseRepo(repo)}>
-              <strong>{repo.fullName}</strong><small>{repo.visibility} · Default: {repo.defaultBranch}</small>
+            {repos.map((repo) => <button key={repo.installationId + ":" + repo.repositoryId} className={"repo-item" + (selected?.repositoryId === repo.repositoryId ? " chosen" : "")} disabled={busy} onClick={() => chooseRepo(repo)}>
+              <strong>{repo.fullName}</strong><small>{repo.visibility} · Default branch: {repo.defaultBranch}</small>
             </button>)}
-            {!filtered.length && !busy && <p>No matching repositories on the loaded pages.</p>}
+            {!repos.length && !busy && <p className="muted small-text">No repositories loaded yet. If you just approved an installation, click Refresh repositories.</p>}
           </div>
           {moreRepos && <button className="button-secondary" disabled={busy} onClick={() => run(() => fetchRepos(repoPage + 1))}>Load more repositories</button>}
           {selected && <div className="branch-picker">
             {emptyBranches && <p>This repository has no branches yet. Connect its default branch to check readiness.</p>}
-            <label>Branch for {selected.fullName}
+            <label>Choose branch for {selected.fullName}
               <select value={branch} onChange={(event) => setBranch(event.target.value)} disabled={busy || !branches.length}>
                 {branch && !branches.some((item) => item.name === branch) && <option value={branch}>{branch} (default)</option>}
                 {branches.map((item) => <option key={item.name} value={item.name}>{item.name}{item.name === selected.defaultBranch ? " (default)" : ""}</option>)}
               </select>
             </label>
             {moreBranches && <button className="button-secondary" disabled={busy} onClick={() => run(() => fetchBranches(selected, branchPage + 1))}>Load more branches</button>}
-            <button className="button-teal" disabled={busy || !branch || (!branches.length && !emptyBranches)} onClick={connect}>Confirm connection</button>
+            <button className="button-teal" disabled={busy || !branch || (!branches.length && !emptyBranches)} onClick={connect}>Confirm &amp; connect repo</button>
           </div>}
         </div>}
       </>}
-      {busy && <p role="status">Working…</p>}
+      {busy && <p role="status" className="status-message">Working…</p>}
       {message && <p role="status" className="file-hint">{message}</p>}
       {error && <p role="alert" className="form-error">{error}</p>}
     </article>
-    {connection && !selecting && <CodebaseIntelligence key={connection.repositoryId + ":" + connection.selectedBranch} projectId={projectId} />}
+
+    {connection && !selecting && (
+      <CodebaseIntelligence
+        key={connection.repositoryId + ":" + connection.selectedBranch}
+        projectId={projectId}
+        onStatusChange={onStatusChange}
+      />
+    )}
   </section>;
 }
-

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Icon from "../../../../components/Icon";
+import { useToast } from "../../../../components/ToastProvider";
 import { apiRequest, clearToken, getToken } from "../../../../lib/api";
 
 const categories = ["Functional Requirements", "Non-Functional Requirements", "Security Requirements", "Performance Requirements", "Scalability Requirements", "Reliability and Availability Requirements", "Usability and Accessibility Requirements", "Compatibility Requirements", "Data and Privacy Requirements", "Compliance Requirements", "Integration Requirements", "Business Requirements"];
@@ -12,6 +13,7 @@ const blankManual = { description: "", requirementType: "Functional", primaryCat
 export default function ProjectSetupPage() {
   const { projectId } = useParams();
   const router = useRouter();
+  const toast = useToast();
   const [project, setProject] = useState(null);
   const [documents, setDocuments] = useState([]);
   const [requirements, setRequirements] = useState([]);
@@ -50,9 +52,14 @@ export default function ProjectSetupPage() {
 
   async function run(action, success) {
     setBusy(true); setError(""); setMessage("");
-    try { await action(); if (success) setMessage(success); await load(); }
-    catch (e) { setError(e.message); }
-    finally { setBusy(false); }
+    try {
+      await action();
+      if (success) { setMessage(success); toast.success(success); }
+      await load();
+    } catch (e) {
+      setError(e.message);
+      toast.error("Action failed", e.message);
+    } finally { setBusy(false); }
   }
 
   async function upload(event) {
@@ -61,7 +68,9 @@ export default function ProjectSetupPage() {
     try {
       await saveSelectedFile(file);
     } catch (e) {
-      setError(uploadError(e));
+      const msg = uploadError(e);
+      setError(msg);
+      toast.error("Upload failed", msg);
     } finally { setBusy(false); setActivity(""); }
   }
 
@@ -82,6 +91,7 @@ export default function ProjectSetupPage() {
     if (fileInput.current) fileInput.current.value = "";
     setDocuments((current) => [result.data, ...current.filter((doc) => doc._id !== result.data._id)]);
     setMessage("Document uploaded. Search indexing is running in the background.");
+    toast.success("Document uploaded", "Tick it and click Extract requirements to continue.");
     setIndexing((count) => count + 1);
     void indexInBackground(result.data._id);
     return result.data._id;
@@ -90,10 +100,12 @@ export default function ProjectSetupPage() {
   async function indexInBackground(documentId) {
     try {
       const indexed = await apiRequest(`/projects/${projectId}/documents/${documentId}/index`, { method: "POST" });
-      setMessage(`Search indexing complete (${indexed.data.totalChunks} sections).`);
+      const msg = `Search indexing complete (${indexed.data.totalChunks} sections).`;
+      setMessage(msg);
+      toast.info("Search index ready", msg);
       await load();
     } catch (e) {
-      setMessage(`Document saved. Search indexing failed: ${e.message}`);
+      setMessage(`Document saved. Search indexing failed (Q&A needs Atlas Vector Search): ${e.message}`);
     } finally {
       setIndexing((count) => Math.max(0, count - 1));
     }
@@ -104,6 +116,7 @@ export default function ProjectSetupPage() {
     try {
       const result = await apiRequest(`/projects/${projectId}/documents`, { signal: AbortSignal.timeout(15000) });
       setDocuments(result.data);
+      toast.info("Document list refreshed");
     } catch {
       setError("Could not refresh documents. Check that the backend is running and try again.");
     }
@@ -112,27 +125,33 @@ export default function ProjectSetupPage() {
   async function extract(ids) {
     if (!ids.length) return;
     setBusy(true); setError(""); setMessage(""); setRetryIds([]);
-    setActivity("Extracting requirements. This may take a few minutes.");
+    setActivity("AI is reading your document and extracting requirements. This usually takes 1–3 minutes.");
+    toast.info("Extracting requirements", "Please wait 1–3 minutes while AI reads your file.");
     try {
       const result = await apiRequest(`/projects/${projectId}/requirements/extract`, { method: "POST", body: JSON.stringify({ documentIds: ids }) });
       setRequirements((current) => [
         ...result.data.requirements,
         ...current.filter((item) => !result.data.requirements.some((added) => added.requirementId === item.requirementId && added.extractionId === item.extractionId))
       ]);
-      setMessage(`${result.data.requirements.length} requirements added for your review.`); setSelectedIds([]);
+      const msg = `${result.data.requirements.length} requirements added for your review.`;
+      setMessage(msg); setSelectedIds([]);
+      toast.success("Extraction complete!", msg);
     } catch (e) {
       setError(e.message); setRetryIds(ids);
+      toast.error("Extraction failed", e.message);
     } finally { setBusy(false); setActivity(""); }
   }
 
   async function startExtraction() {
     if (!file && !documents.length) {
-      setError("Choose a file to extract.");
+      const msg = "Choose a PDF, DOCX, TXT, or MD file first.";
+      setError(msg); toast.warning("No file selected", msg);
       fileInput.current?.click();
       return;
     }
     if (!file && !selectedIds.length && documents.length > 1) {
-      setError("Select a document using its checkbox before extracting.");
+      const msg = "Tick the checkbox next to a document before extracting.";
+      setError(msg); toast.warning("Select a document", msg);
       document.getElementById("first-document-checkbox")?.focus();
       return;
     }
@@ -151,7 +170,9 @@ export default function ProjectSetupPage() {
       setStep(2);
       await extract(ids);
     } catch (e) {
-      setError(uploadError(e));
+      const msg = uploadError(e);
+      setError(msg);
+      toast.error("Could not start extraction", msg);
     } finally { setBusy(false); setActivity(""); }
   }
 
@@ -173,7 +194,10 @@ export default function ProjectSetupPage() {
       const result = await apiRequest(`/projects/${projectId}/requirements/clarify`, { method: "POST", signal: controller.signal });
       setQuestions(result.data); setAnswers((current) => Object.fromEntries(result.data.map((item) => [item.question, current[item.question] || ""]))); setStep(3);
     } catch (e) {
-      if (!controller.signal.aborted) setError(e.message);
+      if (!controller.signal.aborted) {
+        setError(e.message);
+        toast.error("Could not generate questions", e.message);
+      }
     } finally {
       if (questionsRequest.current === controller) {
         questionsRequest.current = null; setQuestionLoading(false); setBusy(false); setActivity("");
@@ -192,21 +216,113 @@ export default function ProjectSetupPage() {
     try {
       const clarifications = questions.map(({ key, question }) => ({ key, question, answer: (answers[question] || "").trim() })).filter((item) => item.answer);
       await apiRequest(`/projects/${projectId}/complete-setup`, { method: "POST", body: JSON.stringify({ clarifications }) });
+      toast.success("Setup complete!", "Follow the 3-step roadmap inside your project.");
       router.push(`/projects/${projectId}`);
-    } catch (e) { setError(e.message); }
-    finally { setBusy(false); }
+    } catch (e) {
+      setError(e.message);
+      toast.error("Could not finish setup", e.message);
+    } finally { setBusy(false); }
   }
 
   if (loading) return <main className="page-center"><div className="loading-card"><span className="loading-dot" />Loading project setup…</div></main>;
-  return <main className="wizard-shell"><header className="topbar"><Link className="brand" href="/dashboard"><span className="brand-mark"><Icon name="spark" /></span>Aether</Link><Link className="topbar-link" href="/dashboard">Save and exit</Link><span /></header><section className="wizard-content wizard-wide"><Link className="back-link" href="/dashboard">← Dashboard</Link><div className="wizard-progress"><span className={step >= 1 ? "current" : ""}>01</span><i /><span className={step >= 2 ? "current" : ""}>02</span><i /><span className={step >= 3 ? "current" : ""}>03</span></div><p className="eyebrow">PROJECT SETUP · {project?.name}</p><h1>{["", "Add source documents", "Review requirements", "Project context"][step]}</h1><p className="wizard-intro">{step === 1 ? "Upload your PRD, SRS, or technical documents. Aether keeps each requirement linked to its source." : step === 2 ? "Review and edit extracted requirements, or add your own. AI suggestions stay pending until you review them." : "A few optional questions may help fill gaps left by the source documents."}</p>
-    {activity && <p className="status-message" role="status">{activity}</p>}
-    {indexing > 0 && <p className="status-message" role="status">Search indexing is running. You can continue reviewing.</p>}
-    {message && <p className="status-message" role="status">{message}</p>}
-    {error && <p className="form-error" role="alert">{error}</p>}
-    {retryIds.length > 0 && <button type="button" className="button-secondary" disabled={busy}
-      onClick={() => { void extract(retryIds); }}>Retry extraction</button>}
-    {step === 1 && <><form className="upload-drop wizard-upload" onSubmit={upload}><label className="feature-icon"><Icon name="upload" /></label><h2>Choose a project document</h2><p>PDF, DOCX, TXT, or Markdown</p><input ref={fileInput} aria-label="Choose a project document" type="file" accept=".pdf,.docx,.txt,.md" onChange={(e) => setFile(e.target.files?.[0] || null)} required /><button className="button-teal" type={file ? "submit" : "button"} disabled={busy} onClick={() => { if (!file) fileInput.current?.click(); }}>{busy ? "Uploading…" : "Upload document"}</button>{<p className="file-hint">{file ? `Selected: ${file.name}` : "Click Upload document to choose a file."}</p>}</form>{documents.length > 0 && <div className="wizard-doc-list">{documents.map((doc, index) => <label className="document-row" key={doc._id}><input id={index === 0 ? "first-document-checkbox" : undefined} type="checkbox" checked={selectedIds.includes(doc._id)} onChange={() => setSelectedIds((s) => s.includes(doc._id) ? s.filter((id) => id !== doc._id) : [...s, doc._id])} /><span className="feature-icon"><Icon name="doc" /></span><span className="document-row-copy"><strong>{doc.originalName}</strong><small>{doc.fileType.toUpperCase()} · {doc.activeChunkGeneration ? "Search indexed" : "Uploaded"}</small></span><Icon name="check" size={16} /></label>)}</div>}<button type="button" className="text-link wizard-skip" onClick={refreshDocuments}>Refresh document list</button><div className="wizard-footer"><span>{documents.length} document{documents.length === 1 ? "" : "s"} added</span><button className="button-teal" disabled={busy} onClick={startExtraction}>Extract selected requirements <Icon name="arrow" size={16} /></button></div><button type="button" className="text-link wizard-skip" onClick={() => setStep(2)}>Continue without extracting yet <Icon name="arrow" size={14} /></button></>}
-    {step === 2 && <><div className="requirement-list setup-requirements">{requirements.map((item) => <article className="requirement-card" key={item._id}><div className="requirement-heading"><span className="requirement-id">{item.requirementId}</span><span className="status-pill">{item.status.replaceAll("_", " ")}</span></div>{editingId === item._id ? <><textarea className="requirement-edit" value={editText} onChange={(e) => setEditText(e.target.value)} rows={3} /><div className="review-actions"><button className="button-teal" disabled={busy} onClick={() => saveEdit(item._id)}>Save edit</button><button className="button-secondary" onClick={() => setEditingId(null)}>Cancel</button></div></> : <><h3>{item.description}</h3><div className="requirement-meta"><span className="meta-tag">{item.primaryCategory}</span><span className="meta-tag">{item.priority}</span><span className="meta-tag">{item.source.documentName}{item.source.page ? ` · p. ${item.source.page}` : ""}</span></div><details><summary>Supporting source text</summary><blockquote>{item.supportingText}</blockquote></details><button className="text-link" onClick={() => { setEditingId(item._id); setEditText(item.description); }}><Icon name="edit" size={15} /> Edit requirement</button></>}</article>)}</div><form className="manual-form" onSubmit={addManual}><h3><Icon name="plus" size={17} /> Add a requirement manually</h3><label>Description<textarea value={manual.description} onChange={(e) => setManual({ ...manual, description: e.target.value })} maxLength={2000} rows={3} required placeholder="Describe one requirement" /></label><div className="manual-fields"><label>Category<select value={manual.primaryCategory} onChange={(e) => setManual({ ...manual, primaryCategory: e.target.value })}>{categories.map((c) => <option key={c}>{c}</option>)}</select></label><label>Priority<select value={manual.priority} onChange={(e) => setManual({ ...manual, priority: e.target.value })}>{["Unknown", "Critical", "High", "Medium", "Low"].map((p) => <option key={p}>{p}</option>)}</select></label></div><button className="button-secondary" disabled={busy}>Add requirement</button></form><div className="wizard-footer"><button className="button-secondary" onClick={() => setStep(1)}>Back</button><button className="button-teal" disabled={busy} onClick={getQuestions}>Continue to project questions <Icon name="arrow" size={16} /></button></div><button type="button" className="text-link wizard-skip" disabled={busy && !questionLoading} onClick={skipQuestions}>Skip optional questions</button></>}
-    {step === 3 && <div className="clarification-card">{questions.length ? <>{questions.map(({ question, rationale }) => <label key={question}>{question}{rationale && <small className="clarification-rationale">{rationale}</small>}<textarea rows={3} value={answers[question] || ""} onChange={(e) => setAnswers({ ...answers, [question]: e.target.value })} placeholder="Your answer (optional)" /></label>)}<p className="file-hint">Leave any answer blank if you do not have that information yet.</p></> : <div className="empty-state"><span className="feature-icon"><Icon name="check" /></span><h3>No additional questions found</h3><p>The current checks found no further relevant questions. You can continue setup.</p></div>}<div className="wizard-footer"><button className="button-secondary" onClick={() => setStep(2)}>Back to requirements</button><button className="button-teal" disabled={busy} onClick={finish}>{busy ? "Finishing…" : "Finish and open project"}<Icon name="arrow" size={16} /></button></div></div>}
-    </section></main>;
+  return <main className="wizard-shell">
+    <header className="topbar">
+      <Link className="brand" href="/dashboard"><span className="brand-mark"><Icon name="spark" /></span>Aether</Link>
+      <Link className="topbar-link" href="/dashboard">Save &amp; exit to dashboard</Link>
+      <span />
+    </header>
+    <section className="wizard-content wizard-wide">
+      <Link className="back-link" href="/dashboard">← Back to dashboard</Link>
+      <div className="wizard-progress-labeled">
+        <span className={step >= 1 ? "current" : ""}><b>01</b> Upload docs</span>
+        <i />
+        <span className={step >= 2 ? "current" : ""}><b>02</b> Review extracted</span>
+        <i />
+        <span className={step >= 3 ? "current" : ""}><b>03</b> Finish setup</span>
+      </div>
+      <p className="eyebrow">PROJECT SETUP · {project?.name}</p>
+      <h1>{["", "Add your project document", "Check extracted requirements", "Optional context questions"][step]}</h1>
+      <p className="wizard-intro">{step === 1 ? "Upload your PRD, SRS, or TXT project notes. Aether will read the file and create a draft list of requirements for you to review." : step === 2 ? "Quickly scan what AI pulled from your document. You can edit text or add missing features now — final Approve/Reject happens inside the Requirement Workspace." : "Answer any quick follow-up questions to fill gaps in your document, or leave them blank and finish."}</p>
+
+      <div className="guide-inline">
+        <Icon name="info" size={16} />
+        <p>{step === 1
+          ? <><b>What happens next?</b> Uploading saves your file. Background <i>search indexing</i> is only for the Q&amp;A chat box. Clicking <b>Extract selected requirements</b> runs AI (1–3 min) to build your requirement list.</>
+          : step === 2
+          ? <><b>Don&rsquo;t worry about approving here.</b> All items stay <code>pending review</code> safely. Click <b>Continue</b> when done, then approve them properly in Phase 2.</>
+          : <><b>Totally optional.</b> Click <b>Finish and open project</b> anytime to unlock the full 3-phase dashboard (Requirements, Neo4j Graph, and GitHub Codebase Analysis).</>}</p>
+      </div>
+
+      {activity && <p className="status-message" role="status">{activity}</p>}
+      {indexing > 0 && <p className="status-message" role="status">Search indexing is running in the background. You can continue anytime.</p>}
+      {message && <p className="status-message" role="status">{message}</p>}
+      {error && <p className="form-error" role="alert">{error}</p>}
+      {retryIds.length > 0 && <button type="button" className="button-secondary" disabled={busy} onClick={() => { void extract(retryIds); }}>Retry extraction</button>}
+
+      {step === 1 && <>
+        <form className="upload-drop wizard-upload" onSubmit={upload}>
+          <label className="feature-icon"><Icon name="upload" /></label>
+          <h2>Choose a project document</h2>
+          <p>PDF, DOCX, TXT, or Markdown (up to 10 MB)</p>
+          <input ref={fileInput} aria-label="Choose a project document" type="file" accept=".pdf,.docx,.txt,.md" onChange={(e) => setFile(e.target.files?.[0] || null)} required />
+          <button className="button-teal" type={file ? "submit" : "button"} disabled={busy} onClick={() => { if (!file) fileInput.current?.click(); }}>{busy ? "Uploading…" : "Upload document"}</button>
+          <p className="file-hint">{file ? `Selected: ${file.name}` : "Click Upload document to pick your SRS/PRD file."}</p>
+        </form>
+        {documents.length > 0 && <div className="wizard-doc-list">
+          {documents.map((doc, index) => <label className="document-row" key={doc._id}>
+            <input id={index === 0 ? "first-document-checkbox" : undefined} type="checkbox" checked={selectedIds.includes(doc._id)} onChange={() => setSelectedIds((s) => s.includes(doc._id) ? s.filter((id) => id !== doc._id) : [...s, doc._id])} />
+            <span className="feature-icon"><Icon name="doc" /></span>
+            <span className="document-row-copy"><strong>{doc.originalName}</strong><small>{doc.fileType.toUpperCase()} · {doc.activeChunkGeneration ? "Search indexed" : "Saved & ready to extract"}</small></span>
+            <Icon name="check" size={16} />
+          </label>)}
+        </div>}
+        <button type="button" className="text-link wizard-skip" onClick={refreshDocuments}><Icon name="refresh" size={14} /> Refresh document list</button>
+        <div className="wizard-footer">
+          <span>{documents.length} document{documents.length === 1 ? "" : "s"} added · {selectedIds.length} selected</span>
+          <button className="button-teal" disabled={busy} onClick={startExtraction}>Extract selected requirements <Icon name="arrow" size={16} /></button>
+        </div>
+        <button type="button" className="text-link wizard-skip" onClick={() => setStep(2)}>Skip extraction for now &amp; continue <Icon name="arrow" size={14} /></button>
+      </>}
+
+      {step === 2 && <>
+        <div className="requirement-list setup-requirements">
+          {requirements.map((item) => <article className="requirement-card" key={item._id}>
+            <div className="requirement-heading"><span className="requirement-id">{item.requirementId}</span><span className="status-pill">{item.status.replaceAll("_", " ")}</span></div>
+            {editingId === item._id ? <><textarea className="requirement-edit" value={editText} onChange={(e) => setEditText(e.target.value)} rows={3} /><div className="review-actions"><button className="button-teal" disabled={busy} onClick={() => saveEdit(item._id)}>Save edit</button><button className="button-secondary" onClick={() => setEditingId(null)}>Cancel</button></div></> : <>
+              <h3>{item.description}</h3>
+              <div className="requirement-meta"><span className="meta-tag">{item.primaryCategory}</span><span className="meta-tag">{item.priority}</span><span className="meta-tag">{item.source.documentName}{item.source.page ? ` · p. ${item.source.page}` : ""}</span></div>
+              <details><summary>Supporting source text</summary><blockquote>{item.supportingText}</blockquote></details>
+              <button className="text-link" onClick={() => { setEditingId(item._id); setEditText(item.description); }}><Icon name="edit" size={15} /> Edit requirement</button>
+            </>}
+          </article>)}
+          {requirements.length === 0 && !busy && <div className="empty-state"><h3>No requirements extracted yet</h3><p>You can add one manually below, go back to extract from a PDF, or continue to finish setup.</p></div>}
+        </div>
+        <form className="manual-form" onSubmit={addManual}>
+          <h3><Icon name="plus" size={17} /> Add a requirement manually</h3>
+          <label>Description<textarea value={manual.description} onChange={(e) => setManual({ ...manual, description: e.target.value })} maxLength={2000} rows={3} required placeholder="Example: Users can sign up and log in using email and password." /></label>
+          <div className="manual-fields">
+            <label>Category<select value={manual.primaryCategory} onChange={(e) => setManual({ ...manual, primaryCategory: e.target.value })}>{categories.map((c) => <option key={c}>{c}</option>)}</select></label>
+            <label>Priority<select value={manual.priority} onChange={(e) => setManual({ ...manual, priority: e.target.value })}>{["Unknown", "Critical", "High", "Medium", "Low"].map((p) => <option key={p}>{p}</option>)}</select></label>
+          </div>
+          <button className="button-secondary" disabled={busy}>Add requirement</button>
+        </form>
+        <div className="wizard-footer">
+          <button className="button-secondary" onClick={() => setStep(1)}>Back</button>
+          <button className="button-teal" disabled={busy} onClick={getQuestions}>Continue to project questions <Icon name="arrow" size={16} /></button>
+        </div>
+        <button type="button" className="text-link wizard-skip" disabled={busy && !questionLoading} onClick={skipQuestions}>Skip optional questions</button>
+      </>}
+
+      {step === 3 && <div className="clarification-card">
+        {questions.length ? <>
+          {questions.map(({ question, rationale }) => <label key={question}>{question}{rationale && <small className="clarification-rationale">{rationale}</small>}<textarea rows={3} value={answers[question] || ""} onChange={(e) => setAnswers({ ...answers, [question]: e.target.value })} placeholder="Your answer (optional)" /></label>)}
+          <p className="file-hint">Leave any answer blank if you don&rsquo;t have that detail yet.</p>
+        </> : <div className="empty-state"><span className="feature-icon"><Icon name="check" /></span><h3>Ready to open your project</h3><p>No extra questions needed. Click below to open the guided Phase 1–3 project dashboard.</p></div>}
+        <div className="wizard-footer">
+          <button className="button-secondary" onClick={() => setStep(2)}>Back to requirements</button>
+          <button className="button-teal" disabled={busy} onClick={finish}>{busy ? "Finishing…" : "Finish and open project"}<Icon name="arrow" size={16} /></button>
+        </div>
+      </div>}
+    </section>
+  </main>;
 }

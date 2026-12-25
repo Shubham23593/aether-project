@@ -8,7 +8,7 @@ Object.assign(process.env, {
   NEO4J_USERNAME: process.env.NEO4J_USERNAME || "neo4j",
   NEO4J_PASSWORD: process.env.NEO4J_PASSWORD || "test"
 });
-const { parseSource, buildGraph, assessReadiness } = await import("../services/codebase.service.js");
+const { parseSource, buildGraph, assessReadiness, applyTraceReview } = await import("../services/codebase.service.js");
 
 function file(path: string, language: string, source: string) {
   return { path, language, sha: "abc", state: "parsed" as const, facts: parseSource(source, path, language) };
@@ -83,4 +83,31 @@ test("readiness distinguishes empty, documentation, isolated code and structured
   const structured = [file("orders.py", "Python", "class Orders:\n    def save(self):\n        return self.validate()\n    def validate(self):\n        return True\n")];
   assert.equal(assessReadiness(structured, graph(structured), 1, summary(1)).readiness, "ready");
   assert.equal(assessReadiness(structured, graph(structured), 2, { ...summary(2), unsupportedFiles: 1 }).readiness, "partial");
+});
+
+test("trace review updates status, reviewer metadata, and rejects missing entries", () => {
+  const initial = [
+    {
+      requirementId: "6b2d0a4b0168a25eddee6368",
+      requirementName: "REQ-001",
+      nodeId: "a".repeat(32),
+      nodeName: "saveOrder",
+      nodePath: "src/orders.ts",
+      nodeKind: "Function",
+      confidence: 0.91,
+      evidence: ["order"]
+    }
+  ];
+  const accepted = applyTraceReview(initial, initial[0]!.requirementId, initial[0]!.nodeId, "accepted", "user-1", "2026-12-25T10:00:00.000Z");
+  assert.equal(accepted.updated.status, "accepted");
+  assert.equal(accepted.updated.reviewedBy, "user-1");
+  assert.equal(accepted.updated.reviewedAt, "2026-12-25T10:00:00.000Z");
+  assert.equal(accepted.traces[0]!.status, "accepted");
+
+  const reset = applyTraceReview(accepted.traces, initial[0]!.requirementId, initial[0]!.nodeId, "pending_review", "user-1", "2026-12-25T10:05:00.000Z");
+  assert.equal(reset.updated.status, "pending_review");
+  assert.equal(reset.updated.reviewedBy, null);
+  assert.equal(reset.updated.reviewedAt, null);
+
+  assert.throws(() => applyTraceReview(initial, "0".repeat(24), "b".repeat(32), "rejected", "user-1", "2026-12-25T10:05:00.000Z"));
 });

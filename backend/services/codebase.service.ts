@@ -609,21 +609,63 @@ async function hasProjection(projectId: string, snapshot: Snapshot) {
   } finally { await session.close(); }
 }
 
+export type TraceStatus = "pending_review" | "accepted" | "rejected";
+export type CodeTrace = {
+  requirementId: string;
+  requirementName: string;
+  nodeId: string;
+  nodeName: string;
+  nodePath?: string;
+  nodeKind?: string;
+  nodeLine?: number;
+  confidence: number;
+  evidence: string[];
+  status?: TraceStatus;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
+};
+
+export function applyTraceReview(
+  traces: CodeTrace[],
+  requirementId: string,
+  nodeId: string,
+  status: TraceStatus,
+  userId: string,
+  nowIso: string
+) {
+  const index = traces.findIndex((trace) => trace.requirementId === requirementId && trace.nodeId === nodeId);
+  if (index < 0) throw new HttpError(404, "Suggested trace link not found");
+  const current = traces[index]!;
+  const updated: CodeTrace = {
+    ...current,
+    status,
+    reviewedBy: status === "pending_review" ? null : userId,
+    reviewedAt: status === "pending_review" ? null : nowIso
+  };
+  const next = traces.map((trace, i) => (i === index ? updated : { ...trace, status: trace.status || "pending_review" }));
+  return { traces: next, updated };
+}
+
 export async function codebaseStatus(projectId: string, userId: string) {
   await requireProjectAccess(projectId, userId);
   const connection = await GitHubConnection.findOne({ projectId });
-  if (!connection) return { status: "not_connected" };
+  if (!connection) return { status: "not_connected", supportedLanguages: [...supported] };
   const analysis = connection.analysis;
   const snapshot = analysis?.snapshot as Snapshot | undefined;
   const assessment = analysis?.assessment as Pick<Snapshot, "summary" | "commitSha" | "analysedAt"> | undefined;
   const expired = analysis?.status === "running" && new Date(analysis.leaseUntil || 0).getTime() < Date.now();
+  const traces = ((analysis?.traces || []) as CodeTrace[]).map((trace) => ({
+    ...trace,
+    status: trace.status || "pending_review"
+  }));
   return { status: expired ? "failed" : analysis?.status || "not_started", stage: expired ? "" : analysis?.stage || "",
     message: expired ? "The analysis was interrupted. Start it again to retry." : analysis?.message || "",
     repository: connection.fullName, branch: connection.selectedBranch,
     commitSha: assessment?.commitSha || snapshot?.commitSha || "", analysedAt: snapshot?.analysedAt || null,
     summary: assessment?.summary || snapshot?.summary || null,
+    supportedLanguages: [...supported],
     graphAvailable: analysis?.status === "complete" && !!snapshot?.nodes.length,
-    traceCount: analysis?.traces?.length || 0, traces: analysis?.traces || [] };
+    traceCount: traces.length, traces };
 }
 
 export async function codebaseRevision(projectId: string, userId: string) {
@@ -754,15 +796,19 @@ export async function suggestCodeTraces(projectId: string, userId: string) {
     const ranked = pairs.map((pair) => ({ ...pair, confidence: similarity(query[pair.ri]!, passages[pair.ni]!) }))
       .filter((pair) => pair.confidence >= 0.82).sort((a, b) => b.confidence - a.confidence);
     const counts = new Map<number, number>();
-    const traces = ranked.filter((pair) => {
+    const traces: CodeTrace[] = ranked.filter((pair) => {
       const count = counts.get(pair.ri) || 0;
       counts.set(pair.ri, count + 1);
       return count < 2;
-    }).map((pair) => ({
-      requirementId: String(requirements[pair.ri]!._id), requirementName: requirements[pair.ri]!.requirementId,
-      nodeId: candidates[pair.ni]!.node.id, nodeName: candidates[pair.ni]!.node.name,
-      confidence: pair.confidence, evidence: pair.evidence
-    }));
+    }).map((pair) => {
+      const node = candidates[pair.ni]!.node;
+      return {
+        requirementId: String(requirements[pair.ri]!._id), requirementName: requirements[pair.ri]!.requirementId,
+        nodeId: node.id, nodeName: node.name, nodePath: node.path, nodeKind: node.kind, nodeLine: node.line,
+        confidence: pair.confidence, evidence: pair.evidence,
+        status: "pending_review" as const, reviewedBy: null, reviewedAt: null
+      };
+    });
     const session = neo4jDriver.session();
     try {
       await session.executeWrite(async (tx) => {
@@ -781,7 +827,7 @@ export async function suggestCodeTraces(projectId: string, userId: string) {
           "WHERE r.codeTraceProjectId = $projectId DELETE r", { projectId });
         await tx.run("UNWIND $traces AS row MATCH (r:AetherRequirement {projectId: $projectId, id: row.requirementId}), " +
           "(n:AetherCode {projectId: $projectId, id: row.nodeId}) " +
-          "CREATE (r)-[:RELATED_TO {codeTraceProjectId: $projectId, inferred: true, confidence: row.confidence, evidence: row.evidence}]->(n)",
+          "CREATE (r)-[:RELATED_TO {codeTraceProjectId: $projectId, inferred: true, status: row.status, confidence: row.confidence, evidence: row.evidence}]->(n)",
         { projectId, traces });
       });
     } catch (error) {
@@ -794,6 +840,79 @@ export async function suggestCodeTraces(projectId: string, userId: string) {
     await GitHubConnection.updateOne({ projectId, "analysis.traceJobId": job },
       { $unset: { "analysis.traceJobId": "", "analysis.traceLeaseUntil": "" } });
   }
+}
+
+export async function reviewCodeTrace(projectId: string, userId: string, input: {
+  requirementId: string; nodeId: string; status: TraceStatus;
+}) {
+  await requireProjectAccess(projectId, userId, true);
+  const connection = await GitHubConnection.findOne({ projectId });
+  if (!connection) throw new HttpError(404, "Connect a GitHub repository first");
+  const analysis = connection.analysis;
+  const snapshot = analysis?.snapshot as Snapshot | undefined;
+  if (analysis?.status !== "complete" || !snapshot?.nodes.length) {
+    throw new HttpError(409, "Complete codebase analysis before reviewing suggested links");
+  }
+  if (new Date(analysis?.traceLeaseUntil || 0) > new Date()) {
+    throw new HttpError(409, "Wait for trace matching to finish before reviewing links");
+  }
+  const existing = (analysis?.traces || []) as CodeTrace[];
+  const result = applyTraceReview(existing, input.requirementId, input.nodeId, input.status, userId, new Date().toISOString());
+  const session = neo4jDriver.session();
+  try {
+    await session.executeWrite(async (tx) => {
+      const root = await tx.run("MATCH (n:AetherCode {projectId: $projectId, kind: 'Repository'}) RETURN n.commitSha AS sha", { projectId });
+      if (root.records[0]?.get("sha") !== snapshot.commitSha) {
+        throw new HttpError(409, "Code graph is out of sync. Re-run analysis first.");
+      }
+      if (input.status === "rejected") {
+        await tx.run(
+          "MATCH (:AetherRequirement {projectId: $projectId, id: $requirementId})-[r:RELATED_TO]->(:AetherCode {projectId: $projectId, id: $nodeId}) " +
+          "WHERE r.codeTraceProjectId = $projectId DELETE r",
+          { projectId, requirementId: input.requirementId, nodeId: input.nodeId }
+        );
+      } else {
+        const updatedEdge = await tx.run(
+          "MATCH (req:AetherRequirement {projectId: $projectId, id: $requirementId}), " +
+          "(node:AetherCode {projectId: $projectId, id: $nodeId}) " +
+          "MERGE (req)-[r:RELATED_TO {codeTraceProjectId: $projectId}]->(node) " +
+          "SET r.inferred = $inferred, r.status = $status, r.confidence = $confidence, " +
+          "r.evidence = $evidence, r.reviewedBy = $reviewedBy, r.reviewedAt = $reviewedAt " +
+          "RETURN count(r) AS count",
+          {
+            projectId,
+            requirementId: input.requirementId,
+            nodeId: input.nodeId,
+            inferred: input.status !== "accepted",
+            status: input.status,
+            confidence: result.updated.confidence,
+            evidence: result.updated.evidence,
+            reviewedBy: result.updated.reviewedBy,
+            reviewedAt: result.updated.reviewedAt
+          }
+        );
+        if (updatedEdge.records[0]?.get("count").toNumber() !== 1) {
+          throw new HttpError(409, "Sync the Intent Graph and re-run codebase analysis before reviewing this link");
+        }
+      }
+    });
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(503, "Neo4j is unavailable. Trace review was not saved.");
+  } finally {
+    await session.close();
+  }
+  const saved = await GitHubConnection.updateOne(
+    {
+      projectId,
+      "analysis.status": "complete",
+      "analysis.snapshot.commitSha": snapshot.commitSha,
+      "analysis.traceLeaseUntil": { $not: { $gte: new Date() } }
+    },
+    { $set: { "analysis.traces": result.traces } }
+  );
+  if (!saved.matchedCount) throw new HttpError(409, "Codebase analysis changed while saving. Refresh and retry.");
+  return { trace: result.updated, traces: result.traces };
 }
 
 export async function codebaseGraph(projectId: string, userId: string, options: {

@@ -37,8 +37,8 @@ An Aether operator must independently verify the association with the GitHub acc
 From the backend directory, an operator with trusted database access can run
 
 ~~~powershell
-npm run github:app -- list
-npm run github:app -- approve AETHER_USER_ID INSTALLATION_ID --confirm-ownership
+npx tsx scripts/github-app.ts list
+npx tsx scripts/github-app.ts approve AETHER_USER_ID INSTALLATION_ID --confirm-ownership
 ~~~
 
 After approval, the user refreshes the repository selector and chooses a repository and branch. This manual approval is necessary for first-time ownership verification without OAuth or webhooks. Existing OAuth-era records are not trusted automatically. Reconnect to create a pending claim, then approve it independently.
@@ -129,11 +129,12 @@ The API uses authenticated project membership. Owners and admins can start analy
 | GET | /revision | Check the selected branch's latest commit |
 | GET | /graph | Explore up to 100 nodes with optional search, kind, type and focus filters |
 | POST | /traces | Suggest links to approved requirements |
+| PATCH | /traces | Accept, reject, or return a suggested link to pending review |
 
 Empty and insufficient repositories do not produce a graph. A ready graph contains meaningful implementation and structural evidence. A partial graph contains usable structures with unsupported, skipped or failed files. File metadata is retained for recognized unsupported languages. JavaScript, TypeScript, JSX, TSX, Python and Java use syntax parsers. Static resolution is conservative and may omit dynamic calls and aliases.
 
 Neo4j stores `AetherCode` nodes with repository, directory, file, module, class, function, method, endpoint, component, model and dependency labels. Relationships include CONTAINS, DEFINES, IMPORTS, DEPENDS_ON, CALLS, EXPOSES, ACCESSES and RENDERS where supported by source evidence. Stable IDs are scoped to the project, repository and branch. MongoDB stores analysis status, commit, parsed facts and graph metadata. Raw source files are not stored.
 
-To suggest intent links, approve requirements and sync the Intent Graph first. The service combines keyword overlap, connected code symbols and local multilingual E5 embeddings through the Python service. It stores inferred RELATED_TO edges with evidence and confidence. Unmatched requirements remain unmapped. Links are suggestions and require human review. Re-analysis or Intent Graph sync clears previous suggestions. No Gemini requests are made.
+To suggest intent links, approve requirements and sync the Intent Graph first. The service combines keyword overlap, connected code symbols and local multilingual E5 embeddings through the Python service. It stores inferred RELATED_TO edges with evidence and confidence. Unmatched requirements remain unmapped. Links are suggestions and require human review (`PATCH /api/github/codebase/:projectId/traces` with `accepted`, `rejected`, or `pending_review`). Accepting sets `inferred: false` and `status: "accepted"` in Neo4j; rejecting deletes the suggested edge. Re-analysis or Intent Graph sync clears previous suggestions. No Gemini requests are made.
 
 Optional backend settings are `CODEBASE_MAX_FILES` (default 250 changed files per run), `CODEBASE_MAX_FILE_BYTES` (default 262144) and `CODEBASE_MAX_TOTAL_BYTES` (default 8388608). Large trees, graph size and trace matching have additional safety limits. Configure Neo4j and the shared `AI_INTERNAL_API_KEY` for graph storage and E5 matching. The first E5 request may download the model.

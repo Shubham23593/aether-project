@@ -6,7 +6,7 @@ import { protect } from "../middleware/auth.middleware.js";
 import { asyncHandler } from "../utils/async-handler.js";
 import { HttpError } from "../utils/http-error.js";
 import { env } from "../config/env.js";
-import { codebaseStatus, codebaseGraph, codebaseRevision, startCodebaseAnalysis, suggestCodeTraces } from "../services/codebase.service.js";
+import { codebaseStatus, codebaseGraph, codebaseRevision, startCodebaseAnalysis, suggestCodeTraces, reviewCodeTrace } from "../services/codebase.service.js";
 import { beginGitHub, finishInstall, registerInstallation, findReturnProject, listRepositories,
   listBranches, connectRepository, getConnection, disconnectRepository, githubError } from "../services/github.service.js";
 
@@ -88,6 +88,14 @@ router.get("/codebase/:projectId/graph", safe(async (req, res) => {
 }));
 router.post("/codebase/:projectId/traces", safe(async (req, res) => {
   res.json({ success: true, data: await suggestCodeTraces(param(req, "projectId"), user(req)) });
+}));
+router.patch("/codebase/:projectId/traces", safe(async (req, res) => {
+  const body = parse(z.object({
+    requirementId: z.string().regex(/^[a-f0-9]{24}$/i),
+    nodeId: z.string().regex(/^[a-f0-9]{32}$/i),
+    status: z.enum(["pending_review", "accepted", "rejected"])
+  }), req.body);
+  res.json({ success: true, data: await reviewCodeTrace(param(req, "projectId"), user(req), body) });
 }));
 router.post("/install", safe(async (req, res) => {
   const body = parse(z.object({ projectId: z.string() }), req.body);
