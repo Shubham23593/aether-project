@@ -128,7 +128,7 @@ export default function RequirementGraph({ graph, onSelect }) {
       </div>
       <div className="requirement-flow">
         <ReactFlow
-          colorMode="light"
+          forceColorMode="light"
           nodes={nodes}
           edges={edges}
           fitView

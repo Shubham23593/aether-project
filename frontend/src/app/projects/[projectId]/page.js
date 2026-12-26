@@ -7,6 +7,7 @@ import Icon from "../../../components/Icon";
 import NotificationBell from "../../../components/NotificationBell";
 import ProjectJourney, { buildProjectNotifications } from "../../../components/ProjectJourney";
 import CodebaseIntegration from "../../../components/CodebaseIntegration";
+import DevActivityPanel from "../../../components/DevActivityPanel";
 import { useToast } from "../../../components/ToastProvider";
 import { apiRequest, clearToken, getToken } from "../../../lib/api";
 
@@ -88,9 +89,9 @@ export default function ProjectPage() {
         setMessage(msg);
         toast.success("Search index ready", msg);
       } catch (indexError) {
-        const msg = `Document saved, but search indexing failed (Q&A requires MongoDB Atlas vector search): ${indexError.message}`;
+        const msg = `Document saved, but search indexing failed: ${indexError.message}`;
         setMessage(msg);
-        toast.warning("Saved without search index", "You can still extract requirements normally.");
+        toast.warning("Saved without search index", "Click Index later to enable Document Q&A.");
       }
       await loadProjectData();
     } catch (error) {
@@ -198,6 +199,7 @@ export default function ProjectPage() {
           <a className="topbar-link" href="#documents">1. Docs</a>
           <Link className="topbar-link" href={`/projects/${projectId}/requirements`}>2. Requirements</Link>
           <a className="topbar-link" href="#codebase">3. GitHub</a>
+          <a className="topbar-link" href="#activity">4. Live Activity</a>
         </nav>
         <div className="user-menu">
           <NotificationBell notifications={notifications} storageKey={String(projectId)} />
@@ -319,7 +321,7 @@ export default function ProjectPage() {
               <input value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Example: What payment methods must checkout support?" maxLength={4000} aria-label="Question about project documents" required />
               <button className="button-teal" disabled={busy || !hasIndexedDoc}><Icon name="arrow" size={15} />{busy ? "Thinking…" : "Ask"}</button>
             </form>
-            {!hasIndexedDoc && <p className="file-hint" style={{ marginTop: 10 }}>Click <b>Index</b> on a document above first. (Note: Semantic Q&amp;A requires MongoDB Atlas Vector Search — local MongoDB only supports upload &amp; requirement extraction.)</p>}
+            {!hasIndexedDoc && <p className="file-hint" style={{ marginTop: 10 }}>Click <b>Index</b> on an uploaded document above to enable AI Q&amp;A. Works on both local MongoDB (exact cosine search) and MongoDB Atlas (vector search).</p>}
             {ragResult && <div className="rag-answer" aria-live="polite"><p className="eyebrow">ANSWER</p><p className="rag-answer-text">{ragResult.answer}</p>{ragResult.sources?.length > 0 && <div className="rag-sources"><strong>Sources</strong>{ragResult.sources.map((source) => {
               const sourceDocument = documents.find((document) => document._id === source.documentId);
               return <details className="rag-source" key={`${source.documentId}-${source.chunkIndex}`}><summary>Source {source.sourceNumber} · {sourceDocument?.originalName || "Project document"} · section {source.chunkIndex + 1}</summary><p>{source.text}</p></details>;
@@ -334,6 +336,9 @@ export default function ProjectPage() {
           onConnectionChange={setConnection}
           onStatusChange={setCodebaseStatus}
         />
+
+        {/* PHASE 4 */}
+        <DevActivityPanel projectId={projectId} />
       </section>
     </main>
   );

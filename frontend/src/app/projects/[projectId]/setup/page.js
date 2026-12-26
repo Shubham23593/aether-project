@@ -105,7 +105,7 @@ export default function ProjectSetupPage() {
       toast.info("Search index ready", msg);
       await load();
     } catch (e) {
-      setMessage(`Document saved. Search indexing failed (Q&A needs Atlas Vector Search): ${e.message}`);
+      setMessage(`Document saved. Search indexing failed: ${e.message}`);
     } finally {
       setIndexing((count) => Math.max(0, count - 1));
     }

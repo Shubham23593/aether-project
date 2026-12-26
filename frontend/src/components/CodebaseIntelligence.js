@@ -192,7 +192,7 @@ export default function CodebaseIntelligence({ projectId, onStatusChange }) {
 
   function resetFilters() { setSearch(""); setKind(""); setType(""); setFocus(""); }
 
-  return <article className="workspace-card codebase-intelligence">
+  return <article className="workspace-card codebase-intelligence" id="codebase-intelligence">
     <div className="card-heading">
       <div>
         <p className="eyebrow">STEP 3B · CODEBASE INTELLIGENCE</p>
@@ -335,7 +335,7 @@ export default function CodebaseIntelligence({ projectId, onStatusChange }) {
       {graph && <p className="small-text muted">{graph.nodes.length} of {graph.total} matching nodes{graph.limited ? ". Search or click a node to narrow the view." : ""}</p>}
       {graph?.nodes.length > 0 && <div className="codebase-flow">
         <ReactFlow
-          colorMode="light"
+          forceColorMode="light"
           key={graph.nodes.map((node) => node.id).join(",")}
           nodes={flowNodes}
           edges={flowEdges}

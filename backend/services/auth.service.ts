@@ -5,12 +5,12 @@ import { HttpError } from "../utils/http-error.js";
 
 const tokenSecret = process.env.JWT_SECRET;
 
-function makeToken(userId: string) {
+export function makeToken(userId: string) {
   if (!tokenSecret) throw new Error("JWT_SECRET is missing");
   return jwt.sign({ userId }, tokenSecret, { expiresIn: "7d" });
 }
 
-function publicUser(user: { _id: unknown; name: string; email: string }) {
+export function publicUser(user: { _id: unknown; name: string; email: string }) {
   return { id: String(user._id), name: user.name, email: user.email };
 }
 

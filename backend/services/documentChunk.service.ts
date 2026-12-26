@@ -188,6 +188,63 @@ export const storeDocumentChunks = async (
   };
 };
 
+export type RankedChunk = {
+  projectId: unknown;
+  documentId: unknown;
+  chunkIndex: number;
+  text: string;
+  similarity: number;
+};
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!;
+    const y = b[i]!;
+    dot += x * y;
+    normA += x * x;
+    normB += y * y;
+  }
+  const denom = Math.sqrt(normA * normB);
+  if (!denom || !Number.isFinite(denom)) return 0;
+  // Atlas cosine vectorSearchScore maps [-1, 1] -> [0, 1] via (1 + cos) / 2.
+  return Math.max(0, Math.min(1, (1 + dot / denom) / 2));
+}
+
+export function rankChunksByCosine<T extends {
+  projectId: unknown;
+  documentId: unknown;
+  chunkIndex: number;
+  text: string;
+  embedding: number[];
+}>(chunks: T[], queryEmbedding: number[], topK: number): RankedChunk[] {
+  return chunks
+    .map((chunk) => ({
+      projectId: chunk.projectId,
+      documentId: chunk.documentId,
+      chunkIndex: chunk.chunkIndex,
+      text: chunk.text,
+      similarity: Math.round(cosineSimilarity(chunk.embedding, queryEmbedding) * 10000) / 10000
+    }))
+    .sort((a, b) => b.similarity - a.similarity)
+    .slice(0, topK);
+}
+
+function isVectorSearchUnsupported(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? Number(error.code) : 0;
+  const msg = "message" in error ? String(error.message) : "";
+  return (
+    code === 40324 ||
+    code === 31082 ||
+    code === 59 ||
+    /\$vectorSearch|vectorSearch|Unrecognized pipeline stage|PlanExecutor|search index.*not found/i.test(msg)
+  );
+}
+
 export const searchSimilarChunks = async (
   projectId: string,
   userId: string,
@@ -218,32 +275,45 @@ export const searchSimilarChunks = async (
   });
   if (!activeGenerations.length) return [];
 
-  const results = await DocumentChunk.aggregate([
-    {
-      $vectorSearch: {
-        index: "document_chunks_vector_index",
-        path: "embedding",
-        queryVector: queryEmbedding,
-        numCandidates: Math.max(topK * 20, 100),
-        limit: topK,
-        filter: {
-          $and: [
-            { projectId: { $eq: projectObjectId } },
-            { generation: { $in: activeGenerations } }
-          ]
+  try {
+    const results = await DocumentChunk.aggregate([
+      {
+        $vectorSearch: {
+          index: "document_chunks_vector_index",
+          path: "embedding",
+          queryVector: queryEmbedding,
+          numCandidates: Math.max(topK * 20, 100),
+          limit: topK,
+          filter: {
+            $and: [
+              { projectId: { $eq: projectObjectId } },
+              { generation: { $in: activeGenerations } }
+            ]
+          }
         }
-      }
-    },
-    {
-      $project: {
-        projectId: 1,
-        documentId: 1,
-        chunkIndex: 1,
-        text: 1,
-        similarity: { $meta: "vectorSearchScore" }
-      }
-    },
-  ]);
-
-  return results;
+      },
+      {
+        $project: {
+          projectId: 1,
+          documentId: 1,
+          chunkIndex: 1,
+          text: 1,
+          similarity: { $meta: "vectorSearchScore" }
+        }
+      },
+    ]);
+    return results;
+  } catch (error) {
+    if (!isVectorSearchUnsupported(error)) throw error;
+    // Local MongoDB does not ship Atlas $vectorSearch; fall back to exact cosine ranking
+    // over the project's active chunk generations (bounded to keep memory safe).
+    const candidates = await DocumentChunk.find({
+      projectId: projectObjectId,
+      generation: { $in: activeGenerations }
+    })
+      .select("projectId documentId chunkIndex text embedding")
+      .limit(2000)
+      .lean();
+    return rankChunksByCosine(candidates, queryEmbedding, topK);
+  }
 };

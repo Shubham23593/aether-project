@@ -1,0 +1,125 @@
+{
+  "name": "aether-vscode",
+  "displayName": "Aether Intent Tracker",
+  "description": "Connect VS Code to Aether to track live file changes, code diffs, and impacted project requirements.",
+  "version": "0.1.0",
+  "publisher": "aether-local",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other",
+    "SCM Providers"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aether-sidebar",
+          "title": "Aether",
+          "icon": "resources/aether-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aether-sidebar": [
+        {
+          "id": "aetherActivityView",
+          "name": "Live Activity & Intent"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aether.signIn",
+        "title": "Aether: Sign In",
+        "icon": "$(sign-in)"
+      },
+      {
+        "command": "aether.signOut",
+        "title": "Aether: Sign Out",
+        "icon": "$(sign-out)"
+      },
+      {
+        "command": "aether.selectProject",
+        "title": "Aether: Select Project Workspace",
+        "icon": "$(repo)"
+      },
+      {
+        "command": "aether.toggleTracking",
+        "title": "Aether: Pause / Resume Tracking",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "aether.syncNow",
+        "title": "Aether: Send Queued Changes Now",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "aether.refreshView",
+        "title": "Aether: Refresh Activity View",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "aether.openDashboard",
+        "title": "Aether: Open Live Dashboard in Browser",
+        "icon": "$(link-external)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "aether.refreshView",
+          "when": "view == aetherActivityView",
+          "group": "navigation"
+        },
+        {
+          "command": "aether.openDashboard",
+          "when": "view == aetherActivityView",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Aether",
+      "properties": {
+        "aether.apiUrl": {
+          "type": "string",
+          "default": "http://localhost:5000/api",
+          "description": "Base URL of the Aether backend API."
+        },
+        "aether.frontendUrl": {
+          "type": "string",
+          "default": "http://localhost:3000",
+          "description": "Base URL of the Aether web dashboard."
+        },
+        "aether.autoTrack": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically track file creates, saves, renames, and deletes once signed in and linked to a project."
+        },
+        "aether.debounceMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 300,
+          "maximum": 15000,
+          "description": "Delay (in milliseconds) before batching and sending file changes to Aether."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node --test out/filters.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.9.3"
+  }
+}

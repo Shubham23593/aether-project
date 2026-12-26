@@ -38,7 +38,7 @@ export function buildProjectNotifications({ projectId, project, documents = [], 
       id: `phase1-not-indexed-${documents.length}`,
       tone: "info",
       title: "Document Q&A not indexed yet",
-      body: "Indexing enables 'Ask your project documents' (RAG search). Note: Atlas vector search is required for Q&A.",
+      body: "Click Index on your uploaded document to enable 'Ask your project documents' (works on local MongoDB & Atlas).",
       href: `/projects/${projectId}#rag`,
       actionLabel: "View Q&A section"
     });
@@ -193,21 +193,21 @@ export default function ProjectJourney({
       detail: codebaseStatus?.status === "running"
         ? "Please wait while Aether parses your repository files and builds the Neo4j Codebase Graph."
         : "Click 'Start Codebase Analysis' to read your functions, files, APIs, and imports.",
-      href: `/projects/${projectId}#codebase`,
+      href: `/projects/${projectId}#codebase-intelligence`,
       cta: "Open Codebase section"
     };
   } else if (traces.length === 0) {
     nextStep = {
       label: "Step 3: Suggest intent-to-code links",
       detail: "Click 'Suggest intent links' so Aether matches your approved requirements with functions and routes.",
-      href: `/projects/${projectId}#codebase`,
+      href: `/projects/${projectId}#codebase-intelligence`,
       cta: "Suggest links"
     };
   } else if (pendingTraces > 0) {
     nextStep = {
       label: `Step 3: Review ${pendingTraces} suggested code link${pendingTraces === 1 ? "" : "s"}`,
       detail: "Accept real matches and reject false ones in the Suggested Intent Links list below.",
-      href: `/projects/${projectId}#codebase`,
+      href: `/projects/${projectId}#codebase-intelligence`,
       cta: "Review links"
     };
   }

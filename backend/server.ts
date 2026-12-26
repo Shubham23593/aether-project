@@ -16,6 +16,7 @@ import requirementRoutes from "./routes/requirement.routes.js";
 import ragRoutes from "./routes/rag.routes.js";
 
 import githubRoutes from "./routes/github.routes.js";
+import activityRoutes from "./routes/activity.routes.js";
 
 const app = express();
 
@@ -24,6 +25,7 @@ app.use(cors({ origin: env.FRONTEND_URL, credentials: true }));
 app.use(express.json({ limit: "1mb" }));
 
 app.use("/api/github", githubRoutes);
+app.use("/api/activity", activityRoutes);
 app.use("/api/health", healthRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/projects", projectRoutes);
