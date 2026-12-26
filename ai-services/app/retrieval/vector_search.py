@@ -34,10 +34,11 @@ async def search_similar_chunks(
     # Step 1: Generate question embedding
     query_embedding = await asyncio.to_thread(generate_embedding, question, "query")
 
-    # Step 2: Prepare request for Node.js backend
+    # Step 2: Prepare request for Node.js backend (includes queryText for hybrid lexical+semantic reranking)
     payload = {
         "projectId": project_id,
         "queryEmbedding": query_embedding,
+        "queryText": question,
         "topK": top_k
     }
 

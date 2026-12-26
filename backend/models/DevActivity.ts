@@ -27,10 +27,11 @@ const relatedRequirementSchema = new Schema({
 
 const devActivitySchema = new Schema({
   projectId: { type: Schema.Types.ObjectId, ref: "Project", required: true },
+  eventId: { type: String, default: "" },
   userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
   userName: { type: String, required: true },
   sessionKey: { type: String, default: "" },
-  eventType: { type: String, enum: ["created", "modified", "deleted", "renamed"], required: true },
+  eventType: { type: String, enum: ["created", "modified", "deleted", "renamed", "branch_changed"], required: true },
   filePath: { type: String, required: true },
   previousPath: { type: String, default: "" },
   repoFullName: { type: String, default: "" },
@@ -48,6 +49,7 @@ const devActivitySchema = new Schema({
 
 devActivitySchema.index({ projectId: 1, occurredAt: -1 });
 devActivitySchema.index({ projectId: 1, eventType: 1, occurredAt: -1 });
+devActivitySchema.index({ projectId: 1, eventId: 1 }, { unique: true, partialFilterExpression: { eventId: { $type: "string", $ne: "" } } });
 
 const editorPairingSchema = new Schema({
   codeHash: { type: String, required: true, unique: true },

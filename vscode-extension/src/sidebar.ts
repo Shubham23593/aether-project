@@ -10,6 +10,8 @@ export type SidebarState = {
   tracking: boolean;
   repoMismatch: boolean;
   queuedCount: number;
+  lastSyncAt: string;
+  privacyMode: string;
   activity: ActivityResponse | null;
   lastError: string;
 };
@@ -40,6 +42,8 @@ export class AetherTreeProvider implements vscode.TreeDataProvider<AetherItem> {
     tracking: false,
     repoMismatch: false,
     queuedCount: 0,
+    lastSyncAt: "",
+    privacyMode: "Metadata-only",
     activity: null,
     lastError: ""
   };
@@ -56,7 +60,7 @@ export class AetherTreeProvider implements vscode.TreeDataProvider<AetherItem> {
   getChildren(element?: AetherItem): AetherItem[] {
     if (element) return element.children;
 
-    const { user, project, git, tracking, repoMismatch, queuedCount, activity, lastError } = this.state;
+    const { user, project, git, tracking, repoMismatch, queuedCount, lastSyncAt, privacyMode, activity, lastError } = this.state;
     const roots: AetherItem[] = [];
 
     if (!user) {
@@ -118,6 +122,14 @@ export class AetherTreeProvider implements vscode.TreeDataProvider<AetherItem> {
       [],
       repoMismatch ? "warning" : tracking ? "pulse" : "debug-pause",
       { command: "aether.toggleTracking", title: "Toggle Tracking" }
+    ));
+
+    roots.push(new AetherItem(
+      `Privacy: ${privacyMode}`,
+      lastSyncAt ? `Last sync ${new Date(lastSyncAt).toLocaleTimeString()}` : "Not synced yet",
+      vscode.TreeItemCollapsibleState.None,
+      [],
+      "shield"
     ));
 
     if (lastError) {

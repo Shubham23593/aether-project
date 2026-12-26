@@ -57,9 +57,18 @@ async def run_rag_pipeline(
             "sources": []
         }
 
-    # Combine retrieved chunks into context
+    # Combine retrieved chunks into context with section & page citations
+    def _label(index: int, chunk: dict) -> str:
+        parts = [f"Source {index}", f"document {chunk['documentId']}"]
+        if chunk.get("pageNumber"):
+            parts.append(f"page {chunk['pageNumber']}")
+        if chunk.get("section"):
+            parts.append(f"section {chunk['section']}")
+        parts.append(f"chunk {chunk['chunkIndex']}")
+        return "[" + " | ".join(parts) + "]"
+
     context = "\n\n".join(
-        f"[Source {index} | document {chunk['documentId']} | chunk {chunk['chunkIndex']}]\n{chunk['text']}"
+        f"{_label(index, chunk)}\n{chunk['text']}"
         for index, chunk in enumerate(retrieved_chunks, start=1)
     )
 
@@ -73,7 +82,9 @@ async def run_rag_pipeline(
             "documentId": chunk["documentId"],
             "chunkIndex": chunk["chunkIndex"],
             "similarity": chunk["similarity"],
-            "text": chunk["text"]
+            "text": chunk["text"],
+            "section": chunk.get("section"),
+            "pageNumber": chunk.get("pageNumber"),
         }
         for index, chunk in enumerate(retrieved_chunks, start=1)
     ]

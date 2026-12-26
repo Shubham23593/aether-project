@@ -75,7 +75,8 @@ export const searchChunks = async (
     const {
       projectId,
       queryEmbedding,
-      topK = 5
+      topK = 5,
+      queryText
     } = req.body;
 
     if (!projectId || !Array.isArray(queryEmbedding)) {
@@ -89,7 +90,8 @@ export const searchChunks = async (
       projectId,
       userId,
       queryEmbedding,
-      topK
+      topK,
+      typeof queryText === "string" ? queryText : undefined
     );
 
     return res.status(200).json({

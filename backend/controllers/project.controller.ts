@@ -56,8 +56,9 @@ export async function getOne(req: Request, res: Response) {
 export async function update(req: Request, res: Response) {
   const body = z.object({
     name: z.string().trim().min(1).max(100).optional(),
-    description: z.string().trim().max(1000).optional()
-  }).strict().refine((value) => Object.keys(value).length > 0, "Provide a name or description to update").safeParse(req.body);
+    description: z.string().trim().max(1000).optional(),
+    status: z.enum(["active", "archived"]).optional()
+  }).strict().refine((value) => Object.keys(value).length > 0, "Provide a field to update").safeParse(req.body);
   if (!body.success) throw new HttpError(400, body.error.issues[0]?.message ?? "Invalid project details");
   const data = await updateProject(param(req, "projectId"), currentUserId(req), body.data);
   res.json({ success: true, data });

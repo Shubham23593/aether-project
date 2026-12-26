@@ -11,7 +11,8 @@ export type MatchableProject = {
 };
 
 export type ActivityEventPayload = {
-  eventType: "created" | "modified" | "deleted" | "renamed";
+  eventId?: string;
+  eventType: "created" | "modified" | "deleted" | "renamed" | "branch_changed";
   filePath: string;
   previousPath?: string;
   language?: string;
@@ -121,6 +122,10 @@ export class AetherClient {
 
   getMe() {
     return this.request<AetherUser>("/auth/me");
+  }
+
+  refreshToken() {
+    return this.request<{ user: AetherUser; token: string }>("/auth/refresh", { method: "POST" });
   }
 
   matchWorkspaces(repoFullName: string) {

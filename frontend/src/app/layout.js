@@ -1,16 +1,19 @@
 import "./globals.css";
+import { ThemeProvider } from "../components/ThemeProvider";
 import { ToastProvider } from "../components/ToastProvider";
 
 export const metadata = {
-  title: "Aether",
-  description: "A clear, step-by-step workspace turning project documents into verified code maps."
+  title: "Aether — Intent & Code Intelligence",
+  description: "Requirement traceability, codebase understanding, and live development context in one workspace."
 };
 
 export default function RootLayout({ children }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <body>
-        <ToastProvider>{children}</ToastProvider>
+        <ThemeProvider>
+          <ToastProvider>{children}</ToastProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

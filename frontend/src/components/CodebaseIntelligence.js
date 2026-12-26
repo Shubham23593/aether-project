@@ -195,8 +195,8 @@ export default function CodebaseIntelligence({ projectId, onStatusChange }) {
   return <article className="workspace-card codebase-intelligence" id="codebase-intelligence">
     <div className="card-heading">
       <div>
-        <p className="eyebrow">STEP 3B · CODEBASE INTELLIGENCE</p>
-        <h2><Icon name="code" size={20} /> Analyze code &amp; match requirements</h2>
+        <p className="eyebrow">CODEBASE INTELLIGENCE</p>
+        <h2><Icon name="code" size={20} /> Repository Analysis &amp; Mapping</h2>
         <p>Branch <b>{status?.branch || "…"}</b> · Latest commit <code>{revision ? revision.commitSha?.slice(0, 8) || "No commits" : "Not checked"}</code></p>
       </div>
       <span className={`status-pill ${status?.status === "complete" ? "pill-ok" : status?.status === "failed" ? "pill-danger" : status?.status === "running" ? "pill-warn" : "pill-muted"}`}>
@@ -249,8 +249,8 @@ export default function CodebaseIntelligence({ projectId, onStatusChange }) {
     {allTraces.length > 0 && <div className="codebase-summary" id="trace-review">
       <div className="trace-head">
         <div>
-          <h3>Step 3C · Review suggested intent links ({allTraces.length})</h3>
-          <p className="muted small-text">AI suggested these requirement-to-code matches using keywords + E5 semantic similarity. Accepting marks the Neo4j link as verified; rejecting removes the suggested edge. Re-running analysis or syncing the Intent Graph resets suggestions.</p>
+          <h3>Suggested Trace Links ({allTraces.length})</h3>
+          <p className="muted small-text">AI suggested these requirement-to-code matches using keywords + E5 semantic similarity. Accepting marks the Neo4j link as verified; rejecting removes the suggested edge. Rejected decisions and manual links are preserved across trace re-runs.</p>
         </div>
       </div>
 
@@ -281,16 +281,18 @@ export default function CodebaseIntelligence({ projectId, onStatusChange }) {
                   {trace.nodeKind && <span className="meta-tag">{trace.nodeKind}</span>}
                 </div>
                 <div className="trace-card-badges">
+                  {trace.manual && <span className="meta-tag">Manual</span>}
+                  {trace.stale && <span className="status-pill pill-warn">Stale</span>}
                   <span className="meta-tag">{Math.round(trace.confidence * 100)}% match</span>
                   <span className={`status-pill ${trace.status === "accepted" ? "pill-ok" : trace.status === "rejected" ? "pill-danger" : "pill-warn"}`}>
                     {traceStatusLabels[trace.status] || trace.status}
                   </span>
                 </div>
               </div>
-              {(trace.nodePath || trace.evidence?.length > 0) && (
+              {(trace.nodePath || trace.evidence?.length > 0 || trace.explanation) && (
                 <p className="trace-meta">
                   {trace.nodePath ? <><code>{trace.nodePath}{trace.nodeLine ? `:${trace.nodeLine}` : ""}</code> · </> : null}
-                  Matched words: {trace.evidence?.join(", ") || "—"}
+                  {trace.explanation || `Matched words: ${trace.evidence?.join(", ") || "—"}`}
                 </p>
               )}
               <div className="review-actions">

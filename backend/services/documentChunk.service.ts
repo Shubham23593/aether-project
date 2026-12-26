@@ -13,6 +13,9 @@ interface ChunkInput {
   chunkIndex: number;
   text: string;
   embedding: number[];
+  section?: string | null | undefined;
+  pageNumber?: number | null | undefined;
+  paragraphIndex?: number | null | undefined;
 }
 
 /**
@@ -67,12 +70,43 @@ export async function prepareDocumentChunkStorage() {
   );
 }
 
-export async function indexProjectDocument(projectId: string, documentId: string, userId: string) {
+export async function indexProjectDocument(
+  projectId: string,
+  documentId: string,
+  userId: string,
+  force = false
+) {
   if (!mongoose.isValidObjectId(projectId) || !mongoose.isValidObjectId(documentId)) {
     throw new HttpError(400, "Invalid project or document ID");
   }
   const document = await DocumentModel.findOne({ _id: documentId, projectId });
   if (!document) throw new HttpError(404, "Document not found in this project");
+
+  // Incremental indexing: reuse the active chunk generation when content SHA-256 is unchanged.
+  if (
+    !force &&
+    document.activeChunkGeneration &&
+    document.contentHash &&
+    document.lastIndexedHash === document.contentHash
+  ) {
+    const existingCount = await DocumentChunk.countDocuments({
+      documentId: document._id,
+      generation: document.activeChunkGeneration
+    });
+    if (existingCount > 0) {
+      return {
+        documentId: String(document._id),
+        totalChunks: existingCount,
+        generation: document.activeChunkGeneration,
+        oldChunksRemoved: true,
+        reused: true,
+        message: "Document content unchanged; reused existing chunk index",
+        documentName: document.originalName,
+        indexedAt: new Date()
+      };
+    }
+  }
+
   if (!process.env.AI_INTERNAL_API_KEY) throw new HttpError(503, "AI service is not configured");
 
   const filePath = path.join(documentUploadDirectory, path.basename(document.storageName));
@@ -95,7 +129,13 @@ export async function indexProjectDocument(projectId: string, documentId: string
   }
 
   const stored = await storeDocumentChunks(projectId, documentId, userId, result.chunks);
-  return { ...stored, documentName: document.originalName, indexedAt: new Date() };
+  if (document.contentHash) {
+    await DocumentModel.updateOne(
+      { _id: document._id, activeChunkGeneration: stored.generation },
+      { $set: { lastIndexedHash: document.contentHash } }
+    );
+  }
+  return { ...stored, reused: false, documentName: document.originalName, indexedAt: new Date() };
 }
 
 export const storeDocumentChunks = async (
@@ -146,6 +186,9 @@ export const storeDocumentChunks = async (
     generation: nextGeneration,
     chunkIndex: chunk.chunkIndex,
     text: chunk.text,
+    section: typeof chunk.section === "string" && chunk.section.trim() ? chunk.section.trim().slice(0, 200) : null,
+    pageNumber: typeof chunk.pageNumber === "number" && Number.isFinite(chunk.pageNumber) ? Math.floor(chunk.pageNumber) : null,
+    paragraphIndex: typeof chunk.paragraphIndex === "number" && Number.isFinite(chunk.paragraphIndex) ? Math.floor(chunk.paragraphIndex) : null,
     embedding: chunk.embedding
   }));
 
@@ -193,8 +236,76 @@ export type RankedChunk = {
   documentId: unknown;
   chunkIndex: number;
   text: string;
+  section?: string | null;
+  pageNumber?: number | null;
+  paragraphIndex?: number | null;
   similarity: number;
+  semanticScore?: number;
+  lexicalScore?: number;
 };
+
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+  "what", "when", "where", "which", "who", "how", "does", "must", "should",
+  "shall", "will", "can", "could", "have", "has", "had", "into", "about",
+  "your", "our", "not", "all", "any", "but", "they", "their", "them"
+]);
+
+function tokenizeForLexical(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3 && !STOP_WORDS.has(token));
+}
+
+export function computeLexicalScore(queryText: string, chunkText: string, section?: string | null): number {
+  const queryNorm = queryText.trim().toLowerCase();
+  if (!queryNorm) return 0;
+  const tokens = Array.from(new Set(tokenizeForLexical(queryNorm)));
+  if (!tokens.length) return 0;
+  const haystack = `${section ?? ""} ${chunkText}`.toLowerCase();
+  let matched = 0;
+  for (const token of tokens) {
+    if (haystack.includes(token)) matched += 1;
+  }
+  let score = matched / tokens.length;
+  // Boost exact multi-word phrase matches and heading matches.
+  if (queryNorm.length >= 6 && haystack.includes(queryNorm)) {
+    score = Math.min(1, score + 0.25);
+  }
+  if (section) {
+    const sectionLower = section.toLowerCase();
+    const sectionHits = tokens.filter((t) => sectionLower.includes(t)).length;
+    if (sectionHits > 0) {
+      score = Math.min(1, score + 0.1 * (sectionHits / tokens.length));
+    }
+  }
+  return Math.max(0, Math.min(1, score));
+}
+
+export function hybridRerankChunks(
+  candidates: RankedChunk[],
+  queryText: string | undefined,
+  topK: number
+): RankedChunk[] {
+  const hasLexical = Boolean(queryText && queryText.trim().length > 0);
+  return candidates
+    .map((chunk) => {
+      const semantic = Math.max(0, Math.min(1, Number(chunk.similarity) || 0));
+      const lexical = hasLexical
+        ? computeLexicalScore(queryText!, chunk.text, chunk.section)
+        : 0;
+      const combined = hasLexical ? semantic * 0.75 + lexical * 0.25 : semantic;
+      return {
+        ...chunk,
+        semanticScore: Math.round(semantic * 10000) / 10000,
+        lexicalScore: Math.round(lexical * 10000) / 10000,
+        similarity: Math.round(combined * 10000) / 10000
+      };
+    })
+    .sort((a, b) => b.similarity - a.similarity)
+    .slice(0, topK);
+}
 
 export function cosineSimilarity(a: number[], b: number[]): number {
   if (a.length !== b.length || a.length === 0) return 0;
@@ -219,6 +330,9 @@ export function rankChunksByCosine<T extends {
   documentId: unknown;
   chunkIndex: number;
   text: string;
+  section?: string | null;
+  pageNumber?: number | null;
+  paragraphIndex?: number | null;
   embedding: number[];
 }>(chunks: T[], queryEmbedding: number[], topK: number): RankedChunk[] {
   return chunks
@@ -227,6 +341,9 @@ export function rankChunksByCosine<T extends {
       documentId: chunk.documentId,
       chunkIndex: chunk.chunkIndex,
       text: chunk.text,
+      section: chunk.section ?? null,
+      pageNumber: chunk.pageNumber ?? null,
+      paragraphIndex: chunk.paragraphIndex ?? null,
       similarity: Math.round(cosineSimilarity(chunk.embedding, queryEmbedding) * 10000) / 10000
     }))
     .sort((a, b) => b.similarity - a.similarity)
@@ -249,7 +366,8 @@ export const searchSimilarChunks = async (
   projectId: string,
   userId: string,
   queryEmbedding: number[],
-  topK: number = 5
+  topK: number = 5,
+  queryText?: string
 ) => {
   if (!mongoose.isValidObjectId(projectId) || !mongoose.isValidObjectId(userId)) {
     throw new HttpError(400, "Invalid project or user ID");
@@ -275,6 +393,8 @@ export const searchSimilarChunks = async (
   });
   if (!activeGenerations.length) return [];
 
+  const poolSize = Math.min(50, Math.max(topK * 3, topK));
+
   try {
     const results = await DocumentChunk.aggregate([
       {
@@ -283,7 +403,7 @@ export const searchSimilarChunks = async (
           path: "embedding",
           queryVector: queryEmbedding,
           numCandidates: Math.max(topK * 20, 100),
-          limit: topK,
+          limit: poolSize,
           filter: {
             $and: [
               { projectId: { $eq: projectObjectId } },
@@ -298,22 +418,26 @@ export const searchSimilarChunks = async (
           documentId: 1,
           chunkIndex: 1,
           text: 1,
+          section: 1,
+          pageNumber: 1,
+          paragraphIndex: 1,
           similarity: { $meta: "vectorSearchScore" }
         }
       },
     ]);
-    return results;
+    return hybridRerankChunks(results as RankedChunk[], queryText, topK);
   } catch (error) {
     if (!isVectorSearchUnsupported(error)) throw error;
     // Local MongoDB does not ship Atlas $vectorSearch; fall back to exact cosine ranking
-    // over the project's active chunk generations (bounded to keep memory safe).
+    // over the project's active chunk generations (bounded to keep memory safe), then rerank.
     const candidates = await DocumentChunk.find({
       projectId: projectObjectId,
       generation: { $in: activeGenerations }
     })
-      .select("projectId documentId chunkIndex text embedding")
+      .select("projectId documentId chunkIndex text section pageNumber paragraphIndex embedding")
       .limit(2000)
       .lean();
-    return rankChunksByCosine(candidates, queryEmbedding, topK);
+    const semanticPool = rankChunksByCosine(candidates, queryEmbedding, poolSize);
+    return hybridRerankChunks(semanticPool, queryText, topK);
   }
 };

@@ -1,12 +1,6 @@
-# Embeddings kya hote hain?
-# Embedding ka simple meaning hai:
-# Text ko numbers ki ek list (vector) mein convert karna, jisse computer us text ka semantic meaning represent kar sake.
-# Computer directly human language ka meaning understand nahi karta. Embedding model text ko numerical representation mein convert karta hai.
-
-
-
-
+from collections import OrderedDict
 from functools import lru_cache
+import hashlib
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
@@ -16,6 +10,9 @@ if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
 
 _model_lock = Lock()
+_cache_lock = Lock()
+_MAX_CACHE_ENTRIES = 2048
+_embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
 
 
 @lru_cache(maxsize=1)
@@ -36,14 +33,44 @@ def _with_task_prefix(text: str, task: Literal["query", "passage"]) -> str:
     return f"{task}: {text}"
 
 
+def _cache_key(prepared: str) -> str:
+    return hashlib.sha256(prepared.encode("utf-8")).hexdigest()
+
+
 def generate_embeddings(
     texts: list[str], task: Literal["query", "passage"] = "passage"
 ) -> list[list[float]]:
     if not texts:
         return []
-    prepared = [_with_task_prefix(text, task) for text in texts]
-    vectors = _get_model().encode(prepared, normalize_embeddings=True)
-    return vectors.tolist()
+    prepared_list = [_with_task_prefix(text, task) for text in texts]
+    keys = [_cache_key(item) for item in prepared_list]
+
+    results: list[list[float] | None] = [None] * len(prepared_list)
+    missing_indices: list[int] = []
+    missing_texts: list[str] = []
+
+    with _cache_lock:
+        for idx, key in enumerate(keys):
+            cached = _embedding_cache.get(key)
+            if cached is not None:
+                _embedding_cache.move_to_end(key)
+                results[idx] = cached
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(prepared_list[idx])
+
+    if missing_texts:
+        encoded = _get_model().encode(missing_texts, normalize_embeddings=True).tolist()
+        with _cache_lock:
+            for idx, vector in zip(missing_indices, encoded):
+                key = keys[idx]
+                _embedding_cache[key] = vector
+                _embedding_cache.move_to_end(key)
+                while len(_embedding_cache) > _MAX_CACHE_ENTRIES:
+                    _embedding_cache.popitem(last=False)
+                results[idx] = vector
+
+    return [vec for vec in results if vec is not None]
 
 
 def generate_embedding(
@@ -61,7 +88,6 @@ def embeddings_if_loaded(
     return generate_embeddings(texts, task=task)
 
 
-# Calculate cosine similarity
 def calculate_similarity(
     embedding1: list[float],
     embedding2: list[float]
@@ -72,8 +98,4 @@ def calculate_similarity(
     vector2 = np.asarray([embedding2], dtype=np.float32)
 
     score = cosine_similarity(vector1, vector2)
-
     return float(score[0, 0])
-
-
-

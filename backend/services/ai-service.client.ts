@@ -89,3 +89,30 @@ export async function requestRagAnswer(
   if (!response.ok) throw new Error(`AI service returned status ${response.status}`);
   return await response.json() as unknown;
 }
+
+export async function requestAcceptanceCriteria(data: {
+  description: string;
+  supportingText?: string;
+  category?: string;
+}) {
+  const internalKey = process.env.AI_INTERNAL_API_KEY;
+  if (!internalKey) throw new HttpError(503, "AI service internal key is not configured");
+  const response = await fetch(`${AI_SERVICE_URL}/requirements/acceptance-criteria`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-AI-Internal-Key": internalKey
+    },
+    body: JSON.stringify({
+      description: data.description,
+      supportingText: data.supportingText || "",
+      category: data.category || ""
+    }),
+    signal: AbortSignal.timeout(extractionTimeoutMs)
+  });
+  if (!response.ok) throw new HttpError(502, `AI service returned status ${response.status}`);
+  return await response.json() as {
+    criteria: Array<{ text: string; format: "standard" | "gwt" }>;
+    usedFallback?: boolean;
+  };
+}

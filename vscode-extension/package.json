@@ -108,6 +108,17 @@
           "minimum": 300,
           "maximum": 15000,
           "description": "Delay (in milliseconds) before batching and sending file changes to Aether."
+        },
+        "aether.includeDiffSummary": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include redacted diff line summaries when saving files. Disabled by default for metadata-only privacy."
+        },
+        "aether.ignorePatterns": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "description": "Extra folder or file path substrings to exclude from tracking."
         }
       }
     }

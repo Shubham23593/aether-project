@@ -7,6 +7,9 @@ export interface IDocumentChunk extends Document {
   chunkIndex: number;
   generation: string;
   text: string;
+  section?: string | null;
+  pageNumber?: number | null;
+  paragraphIndex?: number | null;
   embedding: number[];
 }
 
@@ -37,6 +40,21 @@ const documentChunkSchema = new Schema<IDocumentChunk>(
     text: {
       type: String,
       required: true
+    },
+
+    section: {
+      type: String,
+      default: null
+    },
+
+    pageNumber: {
+      type: Number,
+      default: null
+    },
+
+    paragraphIndex: {
+      type: Number,
+      default: null
     },
 
     embedding: {

@@ -14,6 +14,7 @@ import {
   getProjectActivity,
   listMatchableProjects,
   recordActivityEvents,
+  revokeWorkspaceSession,
   upsertWorkspaceSession
 } from "../services/activity.service.js";
 
@@ -79,11 +80,16 @@ router.post("/:projectId/pair", asyncHandler(async (req: Request, res: Response)
 router.get("/:projectId", asyncHandler(async (req: Request, res: Response) => {
   const query = parse(z.object({
     limit: z.coerce.number().int().min(1).max(100).optional(),
-    eventType: z.enum(["created", "modified", "deleted", "renamed"]).optional(),
+    eventType: z.enum(["created", "modified", "deleted", "renamed", "branch_changed"]).optional(),
     requirementId: z.string().regex(/^[a-f0-9]{24}$/i).optional(),
     file: z.string().max(120).optional()
   }), req.query);
   res.json({ success: true, data: await getProjectActivity(projectParam(req), user(req), query) });
+}));
+
+router.delete("/:projectId/sessions/:sessionId", asyncHandler(async (req: Request, res: Response) => {
+  const sessionId = parse(z.string().regex(/^[a-f0-9]{24}$/i, "Invalid session ID"), req.params.sessionId);
+  res.json({ success: true, data: await revokeWorkspaceSession(projectParam(req), user(req), sessionId) });
 }));
 
 router.post("/:projectId/session", asyncHandler(async (req: Request, res: Response) => {
@@ -110,7 +116,8 @@ router.post("/:projectId/events", asyncHandler(async (req: Request, res: Respons
     repoFullName: z.string().max(200).optional(),
     branch: z.string().max(255).optional(),
     events: z.array(z.object({
-      eventType: z.enum(["created", "modified", "deleted", "renamed"]),
+      eventId: z.string().max(100).optional(),
+      eventType: z.enum(["created", "modified", "deleted", "renamed", "branch_changed"]),
       filePath: z.string().min(1).max(500),
       previousPath: z.string().max(500).optional(),
       language: z.string().max(40).optional(),

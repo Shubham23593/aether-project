@@ -17,15 +17,29 @@ export function normalizeRelativePath(raw: string): string {
   return normalized;
 }
 
-export function isIgnoredPath(filePath: string): boolean {
+export function isIgnoredPath(filePath: string, extraPatterns: string[] = []): boolean {
   const normalized = normalizeRelativePath(filePath);
   if (!normalized) return true;
-  const parts = normalized.toLowerCase().split("/");
+  const lower = normalized.toLowerCase();
+  const parts = lower.split("/");
   if (parts.some((part) => IGNORED_DIRS.has(part))) return true;
   if (parts.some((part) => /^(?:secrets?|credentials?|\.env.*)$/.test(part))) return true;
+  if (extraPatterns.some((pattern) => {
+    const cleaned = pattern.trim().toLowerCase();
+    return cleaned.length > 0 && lower.includes(cleaned);
+  })) return true;
   const name = parts[parts.length - 1] || "";
   if (name.startsWith(".")) return true;
   return /(?:secret|credential|password|private.?key|\.pem$|\.key$|\.p12$|\.lock$|\.min\.|\.generated\.|\.map$|package-lock|yarn\.lock|pnpm-lock|poetry\.lock|composer\.lock)/i.test(name);
+}
+
+export function redactSecretsInText(value: string): string {
+  return value
+    .replace(/mongodb(?:\+srv)?:\/\/[^@\s]+@/gi, "mongodb://[REDACTED]@")
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]")
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "[REDACTED PRIVATE KEY]")
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|AQ\.[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{20,})\b/g, "[REDACTED_KEY]")
+    .replace(/((?:api[_-]?key|password|secret|token)\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]");
 }
 
 export function parseGitRemoteRepo(remoteUrl: string): string | null {

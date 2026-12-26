@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Request, Response } from "express";
-import { registerUser, loginUser, getCurrentUser } from "../services/auth.service.js";
+import { registerUser, loginUser, getCurrentUser, makeToken } from "../services/auth.service.js";
 import { HttpError } from "../utils/http-error.js";
 
 const registerSchema = z.object({
@@ -32,6 +32,12 @@ export async function currentUser(req: Request, res: Response) {
   if (!req.userId) throw new HttpError(401, "Sign in to continue");
   const user = await getCurrentUser(req.userId);
   res.json({ success: true, data: user });
+}
+
+export async function refresh(req: Request, res: Response) {
+  if (!req.userId) throw new HttpError(401, "Sign in to continue");
+  const user = await getCurrentUser(req.userId);
+  res.json({ success: true, data: { user, token: makeToken(req.userId) } });
 }
 
 // Bearer tokens are stateless. The client logs out by discarding its token.

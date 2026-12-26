@@ -24,20 +24,85 @@ export function similarity(first: string, second: string) {
   return a.size && b.size ? intersection / new Set([...a, ...b]).size : 0;
 }
 
+const ACTOR_WORDS = /\b(user|users|admin|administrator|customer|customers|buyer|seller|system|service|api|client|server|application|app|browser|platform|owner|manager|member|developer|guest|operator|visitor|merchant|vendor|student|staff|account|module|database|webhook|scheduler|worker)\b/i;
+const POSITIVE_MODAL = /\b(must|shall|should|will|always|required\s+to|allowed\s+to|able\s+to|supports?)\b/i;
+const NEGATIVE_MODAL = /\b(must\s+not|shall\s+not|should\s+not|will\s+not|cannot|can\s+not|never|forbidden|prohibited|disallowed|unauthorized|not\s+allowed|not\s+store|must\s+never)\b/i;
+const VALIDATION_STOP = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+  "must", "shall", "should", "will", "not", "can", "cannot", "able", "allowed",
+  "never", "always", "have", "has", "had", "into", "when", "then", "also",
+  "system", "user", "users", "application", "platform", "service", "data"
+]);
+
+function keyTerms(text: string): Set<string> {
+  const raw = text.toLowerCase().match(/[a-z0-9]{4,}/g) || [];
+  return new Set(raw.filter((w) => !VALIDATION_STOP.has(w)));
+}
+
+function hasOpposingModality(a: string, b: string): boolean {
+  const aNeg = NEGATIVE_MODAL.test(a);
+  const bNeg = NEGATIVE_MODAL.test(b);
+  const aPos = POSITIVE_MODAL.test(a) && !aNeg;
+  const bPos = POSITIVE_MODAL.test(b) && !bNeg;
+  return (aPos && bNeg) || (aNeg && bPos);
+}
+
+export function detectContradictions(items: ValidationItem[]): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const active = items.filter((i) => i.status !== "rejected");
+  const termMap = new Map(active.map((i) => [String(i._id), keyTerms(i.description)]));
+
+  for (let i = 0; i < active.length; i++) {
+    const first = active[i]!;
+    const firstId = String(first._id);
+    const firstTerms = termMap.get(firstId)!;
+    if (firstTerms.size < 2) continue;
+
+    for (let j = i + 1; j < active.length; j++) {
+      const second = active[j]!;
+      const secondId = String(second._id);
+      if (!hasOpposingModality(first.description, second.description)) continue;
+      const secondTerms = termMap.get(secondId)!;
+      const shared = [...firstTerms].filter((t) => secondTerms.has(t));
+      const overlap = shared.length / Math.min(firstTerms.size, secondTerms.size || 1);
+      if (shared.length >= 2 && overlap >= 0.45) {
+        const firstList = map.get(firstId) || [];
+        firstList.push(secondId);
+        map.set(firstId, firstList);
+
+        const secondList = map.get(secondId) || [];
+        secondList.push(firstId);
+        map.set(secondId, secondList);
+      }
+    }
+  }
+  return map;
+}
+
 export function validateRequirements(items: ValidationItem[]) {
+  const contradictionsMap = detectContradictions(items);
   return items.map((item) => {
+    const id = String(item._id);
     const duplicates = items.filter((other) =>
-      String(other._id) !== String(item._id) && other.status !== "rejected" &&
+      String(other._id) !== id && other.status !== "rejected" &&
       similarity(item.description, other.description) >= 0.8
     ).map((other) => String(other._id));
+    const contradictions = contradictionsMap.get(id) || [];
     const findings: string[] = [];
     if (item.description.trim().split(/\s+/).length < 5) findings.push("Add enough detail to verify the requirement.");
-    if (/\b(fast|easy|efficient|user.friendly|appropriate|etc|as needed|sometimes|soon|secure)\b/i.test(item.description)) {
+    if (!ACTOR_WORDS.test(item.description)) findings.push("Specify the actor or system component responsible.");
+    if (!/\b(must|shall|should|will|can|cannot|when|if|upon|before|after|within|at\s+least|at\s+most)\b/i.test(item.description)) {
+      findings.push("Add a clear obligation or measurable trigger condition.");
+    }
+    if (/\b(fast|easy|efficient|user.friendly|appropriate|etc|as needed|sometimes|soon|secure|flexible|intuitive|robust|scalable)\b/i.test(item.description)) {
       findings.push("Replace vague terms with measurable conditions.");
     }
     if (/\b(it|they|this|that)\b/i.test(item.description)) findings.push("Check that pronouns have a clear reference.");
     if (/\b(and\/or|and|or)\b/i.test(item.description)) findings.push("Check whether this contains multiple conditions.");
-    return { id: String(item._id), duplicates, findings };
+    if (contradictions.length > 0) {
+      findings.push(`Potential contradiction detected with ${contradictions.length} other requirement(s) (opposing obligation).`);
+    }
+    return { id, duplicates, contradictions, findings };
   });
 }
 

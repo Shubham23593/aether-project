@@ -5,26 +5,38 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Icon from "../../components/Icon";
 import NotificationBell from "../../components/NotificationBell";
+import { useTheme } from "../../components/ThemeProvider";
 import { useToast } from "../../components/ToastProvider";
+import { EmptyState, LoadingSkeleton } from "../../components/StateViews";
 import { apiRequest, clearToken, getToken } from "../../lib/api";
 
-function getInitials(name = "A") { return name.split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase()).join("") || "A"; }
+function getInitials(name = "A") {
+  return name.split(/\s+/).slice(0, 2).map((p) => p[0]?.toUpperCase()).join("") || "A";
+}
 
 export default function DashboardPage() {
   const router = useRouter();
+  const { theme, toggleTheme } = useTheme();
   const toast = useToast();
   const [user, setUser] = useState(null);
-  const [projects, setProjects] = useState([]);
-  const [tab, setTab] = useState("Overview");
+  const [items, setItems] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [githubNotice, setGithubNotice] = useState("");
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [sortBy, setSortBy] = useState("updated");
+  const [layout, setLayout] = useState("grid");
 
   const load = useCallback(async () => {
     try {
       const [u, p] = await Promise.all([apiRequest("/auth/me"), apiRequest("/projects")]);
-      setUser(u.data); setProjects(p.data);
-    } catch { clearToken(); router.replace("/login"); }
-    finally { setLoading(false); }
+      setUser(u.data);
+      setItems(p.data || []);
+    } catch {
+      clearToken();
+      router.replace("/login");
+    } finally {
+      setLoading(false);
+    }
   }, [router]);
 
   useEffect(() => {
@@ -32,151 +44,163 @@ export default function DashboardPage() {
     const frame = window.requestAnimationFrame(() => {
       const params = new URLSearchParams(window.location.search);
       if (params.has("github")) {
-        const msg = params.get("github") === "expired"
-          ? "GitHub session expired. Open your project and connect again."
-          : "GitHub connection could not be completed. Open your project and try again.";
-        setGithubNotice(msg);
-        toast.warning("GitHub connection", msg);
+        toast.warning("GitHub connection", "Open your project's Integrations view to complete GitHub setup.");
         params.delete("github");
-        window.history.replaceState(null, "", window.location.pathname + (params.size ? "?" + params : ""));
+        window.history.replaceState(null, "", window.location.pathname);
       }
       void load();
     });
     return () => window.cancelAnimationFrame(frame);
   }, [load, router, toast]);
 
-  async function logout() { try { await apiRequest("/auth/logout", { method: "POST" }); } finally { clearToken(); router.replace("/login"); } }
+  async function logout() {
+    try { await apiRequest("/auth/logout", { method: "POST" }); }
+    finally { clearToken(); router.replace("/login"); }
+  }
 
-  const active = projects.filter(({ project }) => project.status !== "draft");
-  const drafts = projects.filter(({ project }) => project.status === "draft");
-
-  const notifications = useMemo(() => {
-    const items = [];
-    if (githubNotice) {
-      items.push({ id: "gh-notice", tone: "warning", title: "GitHub setup needs attention", body: githubNotice });
-    }
-    if (projects.length === 0) {
-      items.push({
-        id: "no-projects",
-        tone: "info",
-        title: "Create your first project",
-        body: "Start by adding a project name and uploading your SRS or PRD document.",
-        href: "/projects/new",
-        actionLabel: "New project"
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return items
+      .filter(({ project }) => {
+        if (statusFilter !== "all" && project.status !== statusFilter) return false;
+        if (!q) return true;
+        return `${project.name} ${project.description || ""}`.toLowerCase().includes(q);
+      })
+      .sort((a, b) => {
+        if (sortBy === "name") return a.project.name.localeCompare(b.project.name);
+        return new Date(b.project.updatedAt || b.project.createdAt || 0) - new Date(a.project.updatedAt || a.project.createdAt || 0);
       });
-    }
-    for (const { project } of drafts) {
-      items.push({
-        id: `draft-${project._id}`,
-        tone: "warning",
-        title: `Finish setup: ${project.name}`,
-        body: "This project is still a draft. Upload your docs and complete setup to unlock Phase 2 & 3.",
-        href: `/projects/${project._id}/setup`,
-        actionLabel: "Continue setup"
-      });
-    }
-    if (active.length > 0 && drafts.length === 0) {
-      items.push({
-        id: `active-${active[0].project._id}`,
-        tone: "info",
-        title: `Open ${active[0].project.name} checklist`,
-        body: "Check the live 3-step roadmap inside your project for the exact next action.",
-        href: `/projects/${active[0].project._id}`,
-        actionLabel: "Open project"
-      });
-    }
-    return items;
-  }, [active, drafts, githubNotice, projects.length]);
+  }, [items, search, statusFilter, sortBy]);
 
-  if (loading) return <main className="page-center"><div className="loading-card"><span className="loading-dot" />Getting your workspace ready…</div></main>;
+  const notifications = useMemo(() => items
+    .filter(({ project }) => project.status === "draft")
+    .map(({ project }) => ({
+      id: `draft-${project._id}`,
+      tone: "warning",
+      title: `Incomplete setup: ${project.name}`,
+      body: "Resume onboarding to finish uploading documents.",
+      href: `/projects/${project._id}/setup`,
+      actionLabel: "Resume setup"
+    })), [items]);
 
-  return <main className="app-layout">
-    <aside className="app-sidebar">
-      <Link className="brand" href="/dashboard"><span className="brand-mark"><Icon name="spark" /></span>Aether</Link>
-      <div className="sidebar-caption">WORKSPACE</div>
-      <nav className="sidebar-nav" aria-label="Workspace navigation">
-        <button className={`sidebar-link ${tab === "Overview" ? "active" : ""}`} onClick={() => setTab("Overview")}><Icon name="spark" size={17} />Overview</button>
-        <button className={`sidebar-link ${tab === "Projects" ? "active" : ""}`} onClick={() => setTab("Projects")}><Icon name="folder" size={17} />Projects<span className="sidebar-count">{projects.length}</span></button>
-        <Link className="sidebar-link" href="/projects/new"><Icon name="plus" size={17} />New project</Link>
-      </nav>
-      <div className="sidebar-bottom">
-        <div className="sidebar-account"><span className="user-avatar">{getInitials(user?.name)}</span><span><b>{user?.name || "Your account"}</b><small>Workspace member</small></span></div>
-        <button className="sidebar-link sidebar-logout" onClick={logout}><Icon name="logout" size={17} />Log out</button>
-      </div>
-    </aside>
+  if (loading) {
+    return <main className="page-center"><div style={{ width: "min(680px, 90vw)" }}><LoadingSkeleton rows={4} height={64} /></div></main>;
+  }
 
-    <div className="app-main">
-      <header className="app-topbar">
-        <div><span className="eyebrow">AETHER WORKSPACE</span><span className="breadcrumb">{tab}</span></div>
-        <div className="user-menu">
+  const activeCount = items.filter(({ project }) => project.status === "active").length;
+  const draftCount = items.filter(({ project }) => project.status === "draft").length;
+  const totalDocs = items.reduce((sum, item) => sum + (item.stats?.documents || 0), 0);
+  const totalReqs = items.reduce((sum, item) => sum + (item.stats?.requirements || 0), 0);
+
+  return (
+    <div className="dash-shell">
+      <header className="ws-topbar dash-topbar">
+        <div className="ws-topbar-left">
+          <Link className="ws-brand" href="/dashboard">
+            <span className="brand-mark"><Icon name="spark" size={16} /></span>
+            <span>Aether</span>
+          </Link>
+        </div>
+        <div className="ws-topbar-right">
           <NotificationBell notifications={notifications} storageKey="dashboard" />
-          <span className="user-name">{user?.name || "Your account"}</span>
-          <span className="user-avatar">{getInitials(user?.name)}</span>
-          <Link className="button-teal" href="/projects/new"><Icon name="plus" size={16} /> New project</Link>
+          <button type="button" className="icon-btn ws-theme-btn" onClick={toggleTheme} aria-label="Toggle theme">
+            <Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
+          </button>
+          <span className="user-avatar" title={user?.name}>{getInitials(user?.name)}</span>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={logout}><Icon name="logout" size={14} /> Log out</button>
+          <Link className="btn btn-primary btn-sm" href="/projects/new"><Icon name="plus" size={14} /> New project</Link>
         </div>
       </header>
 
-      <section className="dashboard-content dashboard-home" id="overview">
-        {githubNotice && <p className="form-error" role="alert">{githubNotice}</p>}
-        <div className="dashboard-heading">
+      <main className="dash-content">
+        <div className="view-header">
           <div>
-            <p className="eyebrow">{tab === "Overview" ? "YOUR WORKSPACE" : "PROJECT LIBRARY"}</p>
-            <h1>{tab === "Overview" ? `Welcome back${user?.name ? `, ${user.name.split(" ")[0]}` : ""}.` : "Your projects"}</h1>
-            <p>{tab === "Overview" ? "Open a project below to follow the guided 3-step workflow, or create a new workspace." : "Click any project to continue setup, review requirements, or inspect GitHub code."}</p>
+            <h1>Projects</h1>
+            <p className="view-sub">Welcome back{user?.name ? `, ${user.name.split(" ")[0]}` : ""}. Open a workspace to manage requirements, codebase analysis, and live activity.</p>
           </div>
         </div>
 
-        {tab === "Overview" && <>
-          <div className="dashboard-stats">
-            <article><span className="feature-icon"><Icon name="folder" /></span><div><strong>{active.length}</strong><small>Active projects</small></div></article>
-            <article><span className="feature-icon"><Icon name="clock" /></span><div><strong>{drafts.length}</strong><small>Draft setups to finish</small></div></article>
-            <article><span className="feature-icon"><Icon name="spark" /></span><div><strong>{projects.length}</strong><small>Total workspaces</small></div></article>
-          </div>
+        <div className="metrics-grid metrics-compact">
+          <div className="metric-card"><span className="metric-label">Active Projects</span><strong>{activeCount}</strong></div>
+          <div className="metric-card"><span className="metric-label">Draft Setups</span><strong>{draftCount}</strong></div>
+          <div className="metric-card"><span className="metric-label">Total Documents</span><strong>{totalDocs}</strong></div>
+          <div className="metric-card"><span className="metric-label">Total Requirements</span><strong>{totalReqs}</strong></div>
+        </div>
 
-          <section className="quick-start-card" aria-label="How Aether works in 3 steps">
-            <div className="quick-start-head">
-              <div>
-                <p className="eyebrow">QUICK START · HOW TO USE AETHER</p>
-                <h2>3 simple steps inside every project</h2>
-              </div>
-              <Link className="button-secondary" href="/projects/new"><Icon name="plus" size={14} /> Start new project</Link>
-            </div>
-            <div className="quick-start-grid">
-              <div><span className="qs-num">01</span><strong>Upload &amp; Extract</strong><p>Add your SRS/PRD PDF and let AI create a numbered list of requirements.</p></div>
-              <div><span className="qs-num">02</span><strong>Approve &amp; Sync Graph</strong><p>Review requirements, approve dependencies first, then click Sync to Neo4j.</p></div>
-              <div><span className="qs-num">03</span><strong>Connect GitHub &amp; Link</strong><p>Connect your repo, analyze code, and accept or reject matched code links.</p></div>
-            </div>
-          </section>
-        </>}
-
-        <section className="project-section" id="projects">
-          <div className="section-heading">
-            <div><p className="eyebrow">PROJECT LIBRARY</p><h2>Your projects</h2><p>Active projects open directly to the 3-step dashboard. Draft projects resume setup.</p></div>
-            <span className="section-count">{projects.length} {projects.length === 1 ? "project" : "projects"}</span>
+        <div className="toolbar-row">
+          <input className="input" placeholder="Search projects…" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <select className="select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            <option value="all">All statuses</option>
+            <option value="active">Active</option>
+            <option value="draft">Draft</option>
+            <option value="archived">Archived</option>
+          </select>
+          <select className="select" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+            <option value="updated">Recently updated</option>
+            <option value="name">Name (A–Z)</option>
+          </select>
+          <div className="layout-toggle">
+            <button type="button" className={`icon-btn ${layout === "grid" ? "active" : ""}`} onClick={() => setLayout("grid")} aria-label="Grid view"><Icon name="grid" size={15} /></button>
+            <button type="button" className={`icon-btn ${layout === "list" ? "active" : ""}`} onClick={() => setLayout("list")} aria-label="List view"><Icon name="list" size={15} /></button>
           </div>
-          {projects.length === 0 ? (
-            <div className="empty-state">
-              <span className="feature-icon"><Icon name="folder" /></span>
-              <h3>No projects yet</h3>
-              <p>Click &ldquo;Create a project&rdquo; to name your workspace and upload your first SRS or PRD document.</p>
-              <Link className="button-teal" href="/projects/new" style={{ marginTop: 12 }}><Icon name="plus" size={16} /> Create a project</Link>
-            </div>
-          ) : (
-            <div className="project-grid">
-              {projects.map(({ project, role }) => (
-                <Link className={`project-tile ${project.status === "draft" ? "draft-tile" : ""}`} href={project.status === "draft" ? `/projects/${project._id}/setup` : `/projects/${project._id}`} key={project._id}>
-                  <span className="project-glyph"><Icon name={project.status === "draft" ? "clock" : "folder"} /></span>
-                  <span className={`role-pill ${project.status === "draft" ? "pill-warn" : ""}`}>{project.status === "draft" ? "Setup draft" : role}</span>
+        </div>
+
+        {filtered.length === 0 ? (
+          <EmptyState
+            icon="folder"
+            title={items.length === 0 ? "Create your first project" : "No projects match your filter"}
+            description={items.length === 0 ? "Start by naming your project and uploading your specification documents." : "Clear your search or status filter."}
+            action={items.length === 0 ? <Link className="btn btn-primary" href="/projects/new"><Icon name="plus" size={15} /> Create project</Link> : null}
+          />
+        ) : layout === "list" ? (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead><tr><th>Project</th><th>Status</th><th>Docs</th><th>Requirements</th><th>Repository</th><th>Activity</th><th>Updated</th></tr></thead>
+              <tbody>
+                {filtered.map(({ project, stats }) => {
+                  const href = project.status === "draft" ? `/projects/${project._id}/setup` : `/projects/${project._id}?view=overview`;
+                  return (
+                    <tr key={project._id} className="clickable-row" onClick={() => router.push(href)}>
+                      <td><strong>{project.name}</strong><br /><small className="muted">{project.description || "—"}</small></td>
+                      <td><span className={`badge badge-${project.status === "active" ? "success" : project.status === "draft" ? "warning" : "neutral"}`}>{project.status}</span></td>
+                      <td>{stats?.documents ?? 0}</td>
+                      <td>{stats?.requirements ?? 0}</td>
+                      <td className="mono small-text">{stats?.repository || "Not linked"}</td>
+                      <td>{stats?.activeSessions > 0 ? <span className="badge badge-success">Live ({stats.activeSessions})</span> : <span className="muted small-text">Idle</span>}</td>
+                      <td className="muted small-text">{project.updatedAt ? new Date(project.updatedAt).toLocaleDateString() : "—"}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="proj-grid">
+            {filtered.map(({ project, stats }) => {
+              const href = project.status === "draft" ? `/projects/${project._id}/setup` : `/projects/${project._id}?view=overview`;
+              return (
+                <Link key={project._id} href={href} className="proj-card">
+                  <div className="proj-card-head">
+                    <span className="ws-proj-avatar">{getInitials(project.name)}</span>
+                    <span className={`badge badge-${project.status === "active" ? "success" : project.status === "draft" ? "warning" : "neutral"}`}>{project.status}</span>
+                  </div>
                   <h3>{project.name}</h3>
-                  <p>{project.description || (project.status === "draft" ? "Click to finish uploading documents and setup." : "Open to view Phase 1–3 checklist, requirements & GitHub code.")}</p>
-                  <span className="project-tile-meta"><Icon name="clock" size={13} /> Updated {project.updatedAt || project.createdAt ? new Date(project.updatedAt || project.createdAt).toLocaleDateString() : "Recently"}</span>
-                  <span className="project-tile-link">{project.status === "draft" ? "Continue setup" : "Open project"} <Icon name="arrow" size={14} /></span>
+                  <p>{project.description || "Aether project workspace"}</p>
+                  <div className="proj-meta-row">
+                    <span>{stats?.documents ?? 0} docs</span>
+                    <span>{stats?.requirements ?? 0} reqs</span>
+                    <span>{stats?.repository ? stats.repository.split("/")[1] || stats.repository : "No repo"}</span>
+                  </div>
+                  <div className="proj-card-foot">
+                    <small className="muted">Updated {project.updatedAt ? new Date(project.updatedAt).toLocaleDateString() : "Recently"}</small>
+                    {stats?.activeSessions > 0 && <span className="badge badge-success">Editor live</span>}
+                  </div>
                 </Link>
-              ))}
-            </div>
-          )}
-        </section>
-      </section>
+              );
+            })}
+          </div>
+        )}
+      </main>
     </div>
-  </main>;
+  );
 }

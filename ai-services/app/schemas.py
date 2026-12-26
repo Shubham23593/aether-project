@@ -21,6 +21,9 @@ class IndexedChunk(AetherModel):
     chunkIndex: int = Field(ge=0)
     text: str = Field(min_length=1)
     embedding: list[float] = Field(min_length=384, max_length=384)
+    section: str | None = None
+    pageNumber: int | None = None
+    paragraphIndex: int | None = None
 
 
 class DocumentIndexResponse(AetherModel):
@@ -42,6 +45,8 @@ class RagSource(AetherModel):
     chunkIndex: int
     similarity: float
     text: str
+    section: str | None = None
+    pageNumber: int | None = None
 
 
 class RagAskResponse(AetherModel):

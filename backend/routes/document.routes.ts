@@ -4,7 +4,17 @@ import { uploadDocumentFile } from "../middleware/upload.middleware.js";
 import { asyncHandler } from "../utils/async-handler.js";
 import { HttpError } from "../utils/http-error.js";
 import { getProjectById } from "../services/project.service.js";
-import { deleteDocument, getDocument, indexDocument, listDocuments, uploadDocument } from "../controllers/document.controller.js";
+import {
+  deleteDocument,
+  documentImpact,
+  downloadDocument,
+  getDocument,
+  indexDocument,
+  listDocuments,
+  queueDocumentProcessing,
+  replaceDocument,
+  uploadDocument
+} from "../controllers/document.controller.js";
 
 const router = Router();
 
@@ -17,6 +27,10 @@ router.use("/:projectId/documents", asyncHandler(async (req, _res, next) => {
 
 router.post("/:projectId/documents", uploadDocumentFile.single("file"), asyncHandler(uploadDocument));
 router.get("/:projectId/documents", asyncHandler(listDocuments));
+router.get("/:projectId/documents/:documentId/impact", asyncHandler(documentImpact));
+router.get("/:projectId/documents/:documentId/download", asyncHandler(downloadDocument));
+router.post("/:projectId/documents/:documentId/replace", uploadDocumentFile.single("file"), asyncHandler(replaceDocument));
+router.post("/:projectId/documents/:documentId/process", asyncHandler(queueDocumentProcessing));
 router.get("/:projectId/documents/:documentId", asyncHandler(getDocument));
 router.post("/:projectId/documents/:documentId/index", asyncHandler(indexDocument));
 router.delete("/:projectId/documents/:documentId", asyncHandler(deleteDocument));

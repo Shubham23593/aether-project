@@ -27,6 +27,7 @@ const connectionSchema = new Schema({
   selectedBranch: { type: String, required: true },
   htmlUrl: { type: String, required: true },
   connectedAt: { type: Date, required: true },
+  accessStatus: { type: String, enum: ["active", "revoked"], default: "active" },
   syncStatus: { type: String, enum: ["not_started"], default: "not_started" },
   lastSyncedAt: { type: Date, default: null },
   analysis: { type: Schema.Types.Mixed, default: undefined }

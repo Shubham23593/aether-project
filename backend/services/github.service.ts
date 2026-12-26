@@ -94,13 +94,55 @@ export async function beginGitHub(userId: string, projectId: string, browserNonc
   return url.toString();
 }
 
-export async function finishInstall(state: string, installationId: string, browserNonce: string) {
-  const pending = await consumeState(state, browserNonce);
-  if (!/^[0-9]+$/.test(installationId)) throw new HttpError(400, "Invalid installation");
-  return registerInstallation(String(pending.userId), String(pending.projectId), Number(installationId));
+async function verifyUserOAuthInstallation(code: string, installationId: number): Promise<boolean> {
+  const clientId = env.GITHUB_CLIENT_ID;
+  const clientSecret = env.GITHUB_CLIENT_SECRET;
+  if (!clientId || !clientSecret || !code) return false;
+  try {
+    const tokenResp = await fetch("https://github.com/login/oauth/access_token", {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code }),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!tokenResp.ok) return false;
+    const tokenBody = (await tokenResp.json()) as { access_token?: string };
+    if (!tokenBody.access_token) return false;
+    const instResp = await fetch("https://api.github.com/user/installations?per_page=100", {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${tokenBody.access_token}`,
+        "X-GitHub-Api-Version": "2022-11-28"
+      },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (!instResp.ok) return false;
+    const instBody = (await instResp.json()) as { installations?: Array<{ id?: number }> };
+    return Boolean(instBody.installations?.some((item) => Number(item.id) === installationId));
+  } catch {
+    return false;
+  }
 }
 
-export async function registerInstallation(userId: string, projectId: string, id: number) {
+export async function finishInstall(
+  state: string,
+  installationId: string,
+  browserNonce: string,
+  oauthCode?: string
+) {
+  const pending = await consumeState(state, browserNonce);
+  if (!/^[0-9]+$/.test(installationId)) throw new HttpError(400, "Invalid installation");
+  const numericId = Number(installationId);
+  const oauthVerified = oauthCode ? await verifyUserOAuthInstallation(oauthCode, numericId) : false;
+  return registerInstallation(String(pending.userId), String(pending.projectId), numericId, oauthVerified);
+}
+
+export async function registerInstallation(
+  userId: string,
+  projectId: string,
+  id: number,
+  verifiedViaOAuth = false
+) {
   await requireProjectAccess(projectId, userId, true);
   const { contentsPermission: _permission, ...details } = await verifyInstallation(id);
   const client = await installationClient(id);
@@ -110,8 +152,16 @@ export async function registerInstallation(userId: string, projectId: string, id
     if (String(claimed.userId) !== userId) throw new HttpError(403, "Installation is already linked to another account");
     return { projectId, status: "connected" };
   }
-  // GitHub does not sign setup callbacks. A trusted operator must verify the
-  // Aether-to-GitHub account association before this claim grants any access.
+  if (verifiedViaOAuth) {
+    await GitHubInstallation.findOneAndUpdate(
+      { userId, installationId: id },
+      { ...details, status: "active", verifiedAt: new Date() },
+      { upsert: true, runValidators: true }
+    );
+    return { projectId, status: "connected" };
+  }
+  // When OAuth user-to-server verification is unavailable, keep the claim pending
+  // until an operator confirms ownership so callbacks cannot hijack installations.
   await GitHubInstallation.findOneAndUpdate({
     userId, installationId: id, verifiedAt: { $exists: false }
   }, { ...details, status: "pending" }, { upsert: true, runValidators: true });
@@ -141,6 +191,9 @@ export async function codebaseSource(projectId: string, userId: string) {
   await requireProjectAccess(projectId, userId);
   const connection = await GitHubConnection.findOne({ projectId });
   if (!connection?.installationUserId) throw new HttpError(404, "Connect a GitHub repository first");
+  if (connection.accessStatus === "revoked") {
+    throw new HttpError(403, "Repository access was revoked on GitHub. Reconnect the repository.");
+  }
   const client = await approvedClient(String(connection.installationUserId), connection.installationId);
   // Check the repository ID as well as its name in case it was renamed or replaced.
   const repos = await client.paginate("GET /installation/repositories", { per_page: 100 });
@@ -248,7 +301,7 @@ export async function connectRepository(userId: string, input: {
     installationId: input.installationId, installationUserId: userId, repositoryId: repo.repositoryId,
     owner: repo.owner, repoName: repo.name, fullName: repo.fullName, visibility: repo.visibility,
     defaultBranch: repo.defaultBranch, selectedBranch: input.selectedBranch, htmlUrl: repo.htmlUrl,
-    connectedAt: new Date(), syncStatus: "not_started", lastSyncedAt: null
+    connectedAt: new Date(), accessStatus: "active", syncStatus: "not_started", lastSyncedAt: null
   }, { upsert: true, returnDocument: "after", runValidators: true });
 }
 

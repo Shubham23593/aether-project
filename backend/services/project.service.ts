@@ -59,10 +59,53 @@ export async function completeProjectSetup(
 }
 
 export async function getUserProjects(userId: string) {
-  const memberships = await ProjectMember.find({ userId }).populate("projectId");
-  return memberships
-    .filter((membership) => membership.projectId !== null)
-    .map((membership) => ({ project: membership.projectId, role: membership.role }));
+  const memberships = await ProjectMember.find({ userId }).populate("projectId").lean();
+  const valid = memberships.filter((membership) => membership.projectId !== null);
+  const projectIds = valid.map((m) => (m.projectId as { _id: mongoose.Types.ObjectId })._id);
+  const [docCounts, reqCounts, conns, sessions] = await Promise.all([
+    DocumentModel.aggregate([
+      { $match: { projectId: { $in: projectIds } } },
+      { $group: { _id: "$projectId", count: { $sum: 1 } } }
+    ]),
+    Requirement.aggregate([
+      { $match: { projectId: { $in: projectIds } } },
+      { $group: { _id: "$projectId", total: { $sum: 1 }, approved: { $sum: { $cond: [{ $eq: ["$status", "accepted"] }, 1, 0] } } } }
+    ]),
+    GitHubConnection.find({ projectId: { $in: projectIds } }).select("projectId fullName selectedBranch analysis.status").lean(),
+    (await import("../models/DevActivity.js")).WorkspaceSession.find({ projectId: { $in: projectIds }, status: "active" })
+      .select("projectId lastHeartbeatAt").lean()
+  ]);
+
+  const docMap = new Map(docCounts.map((d) => [String(d._id), d.count as number]));
+  const reqMap = new Map(reqCounts.map((r) => [String(r._id), { total: r.total as number, approved: r.approved as number }]));
+  const connMap = new Map(conns.map((c) => [String(c.projectId), c]));
+  const liveCut = Date.now() - 5 * 60_000;
+  const sessionMap = new Map<string, number>();
+  for (const s of sessions) {
+    if (new Date(s.lastHeartbeatAt).getTime() >= liveCut) {
+      const k = String(s.projectId);
+      sessionMap.set(k, (sessionMap.get(k) || 0) + 1);
+    }
+  }
+
+  return valid.map((membership) => {
+    const proj = membership.projectId as unknown as { _id: mongoose.Types.ObjectId; [k: string]: unknown };
+    const id = String(proj._id);
+    const conn = connMap.get(id);
+    const reqs = reqMap.get(id) || { total: 0, approved: 0 };
+    return {
+      project: proj,
+      role: membership.role,
+      stats: {
+        documents: docMap.get(id) || 0,
+        requirements: reqs.total,
+        requirementsApproved: reqs.approved,
+        repository: conn?.fullName || null,
+        analysisStatus: (conn?.analysis as { status?: string } | undefined)?.status || "not_started",
+        activeSessions: sessionMap.get(id) || 0
+      }
+    };
+  });
 }
 
 export async function getProjectById(projectId: string, userId: string) {
@@ -75,7 +118,7 @@ export async function getProjectById(projectId: string, userId: string) {
 export async function updateProject(
   projectId: string,
   userId: string,
-  data: { name?: string | undefined; description?: string | undefined }
+  data: { name?: string | undefined; description?: string | undefined; status?: "active" | "archived" | undefined }
 ) {
   const membership = await requireMembership(projectId, userId);
   if (!["owner", "admin"].includes(membership.role)) {
@@ -106,6 +149,18 @@ export async function deleteProject(projectId: string, userId: string) {
   await RequirementExtraction.deleteMany({ projectId });
   await GitHubConnection.deleteMany({ projectId });
   await GitHubState.deleteMany({ projectId });
+  const [{ DevActivity, EditorPairingCode, WorkspaceSession }, { BackgroundJob, GraphSyncOutbox, RagConversation }] = await Promise.all([
+    import("../models/DevActivity.js"),
+    import("../models/BackgroundJob.js")
+  ]);
+  await Promise.all([
+    DevActivity.deleteMany({ projectId }),
+    WorkspaceSession.deleteMany({ projectId }),
+    EditorPairingCode.deleteMany({ projectId }),
+    BackgroundJob.deleteMany({ projectId }),
+    GraphSyncOutbox.deleteMany({ projectId }),
+    RagConversation.deleteMany({ projectId })
+  ]);
   await ProjectMember.deleteMany({ projectId });
   await Project.findByIdAndDelete(projectId);
 }

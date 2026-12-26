@@ -16,7 +16,7 @@ const notices = {
   permissions: "The GitHub App needs Contents read permission. Update the installation permissions and try again."
 };
 
-export default function CodebaseIntegration({ projectId, userId = "", onConnectionChange, onStatusChange }) {
+export default function CodebaseIntegration({ projectId, userId = "", onConnectionChange, onStatusChange, hideIntelligence = false }) {
   const toast = useToast();
   const [connection, setConnection] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -196,27 +196,26 @@ export default function CodebaseIntegration({ projectId, userId = "", onConnecti
 
   const approvalCommand = `npx tsx scripts/github-app.ts approve ${userId || "YOUR_USER_ID"} ${lastRegisteredId || "YOUR_INSTALLATION_ID"} --confirm-ownership`;
 
-  return <section className="project-section" id="codebase">
-    <div className="phase-section-label">
-      <span className="phase-badge">PHASE 3</span>
-      <div>
-        <h2>GitHub Repository &amp; Codebase Analysis</h2>
-        <p>Connect your project&rsquo;s GitHub code so Aether can build a Codebase Graph and link functions to your approved requirements.</p>
-      </div>
-    </div>
-
-    <article className="workspace-card codebase-card">
-      <div className="card-heading">
+  return <section className="project-section" id="codebase" style={{ marginTop: 0 }}>
+    <article className="panel codebase-card">
+      <div className="panel-head">
         <div>
-          <p className="eyebrow">STEP 3A · CONNECT REPOSITORY</p>
-          <h2><Icon name="github" size={21} />{connection ? connection.fullName : "Connect Your Codebase"}</h2>
-          <p>{connection ? "Connected! Use Step 3B below to analyze code and review requirement links." : "Link a GitHub repository (read-only access — Aether never modifies your code)."}</p>
+          <p className="eyebrow">GITHUB REPOSITORY</p>
+          <h2><Icon name="github" size={20} /> {connection ? connection.fullName : "Connect GitHub Repository"}</h2>
+          <p className="muted small-text">{connection ? "Read-only repository access is active." : "Link a repository so Aether can analyze your codebase and map requirements to symbols."}</p>
         </div>
-        <span className={`status-pill ${connection ? "pill-ok" : "pill-muted"}`}>{connection ? "Connected" : "Not connected"}</span>
+        <span className={`badge badge-${connection ? (connection.accessStatus === "revoked" ? "danger" : "success") : "neutral"}`}>
+          {connection ? (connection.accessStatus === "revoked" ? "Access revoked" : "Connected") : "Not connected"}
+        </span>
       </div>
 
       {loading ? <p role="status">Loading connection…</p> : <>
         {connection && !selecting && <>
+          {connection.accessStatus === "revoked" && (
+            <p role="alert" className="form-error">
+              GitHub access to this repository was revoked, suspended, or removed. Reconnect the repository to resume analysis.
+            </p>
+          )}
           <dl className="codebase-meta">
             <div><dt>Repository</dt><dd><a href={connection.htmlUrl} target="_blank" rel="noreferrer">{connection.fullName}</a></dd></div>
             <div><dt>Owner</dt><dd>{connection.owner}</dd></div>
@@ -249,7 +248,7 @@ export default function CodebaseIntegration({ projectId, userId = "", onConnecti
         {selecting && <div className="repo-selector">
           <div className="codebase-actions">
             <button className="button-secondary" disabled={busy} onClick={() => authorize()}>Install GitHub App (new)</button>
-            <button className="button-secondary" disabled={busy} onClick={() => setRegistering(!registering)}>{registering ? "Hide ID form" : "Register existing installation ID"}</button>
+            <button className="button-secondary" disabled={busy} onClick={() => setRegistering(!registering)}>{registering ? "Hide ID form" : "Advanced: Register existing ID"}</button>
             <button className="button-secondary" disabled={busy} onClick={() => setSelecting(false)}>Cancel</button>
           </div>
 
@@ -306,7 +305,7 @@ export default function CodebaseIntegration({ projectId, userId = "", onConnecti
       {error && <p role="alert" className="form-error">{error}</p>}
     </article>
 
-    {connection && !selecting && (
+    {!hideIntelligence && connection && !selecting && (
       <CodebaseIntelligence
         key={connection.repositoryId + ":" + connection.selectedBranch}
         projectId={projectId}

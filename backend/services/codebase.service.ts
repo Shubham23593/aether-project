@@ -620,10 +620,25 @@ export type CodeTrace = {
   nodeLine?: number;
   confidence: number;
   evidence: string[];
+  explanation?: string;
+  fileSha?: string;
   status?: TraceStatus;
+  stale?: boolean;
+  manual?: boolean;
   reviewedBy?: string | null;
   reviewedAt?: string | null;
 };
+
+function buildTraceExplanation(
+  node: { kind: string; name: string; path?: string },
+  evidence: string[],
+  confidence: number
+): string {
+  const pct = Math.round(confidence * 100);
+  const where = node.path ? ` in ${node.path}` : "";
+  const kw = evidence.length ? `matched keyword(s): ${evidence.join(", ")}` : "semantic similarity match";
+  return `${node.kind} ${node.name}${where} ${kw} (${pct}% E5 similarity).`;
+}
 
 export function applyTraceReview(
   traces: CodeTrace[],
@@ -793,27 +808,59 @@ export async function suggestCodeTraces(projectId: string, userId: string) {
     const query = pairs.length ? await requestEmbeddings(requirements.map((r) => r.description.slice(0, 1000)), "query") : [];
     const passages = pairs.length ? await requestEmbeddings(candidates.map(({ node }) =>
       (node.kind + " " + node.name + " in " + node.path).slice(0, 1000)), "passage") : [];
+    const existingTraces = (connection.analysis?.traces || []) as CodeTrace[];
+    const fileShaByPath = new Map((snapshot.files || []).map((f) => [f.path, f.sha]));
+    const activeNodeIds = new Set(snapshot.nodes.map((n) => n.id));
+    const activeReqIds = new Set(requirements.map((r) => String(r._id)));
+    // Preserve manual links and previously rejected decisions (unless the target file changed).
+    const preservedManual = existingTraces.filter(
+      (t) => t.manual && activeNodeIds.has(t.nodeId) && activeReqIds.has(t.requirementId)
+    );
+    const preservedRejected = existingTraces.filter((t) => {
+      if (t.status !== "rejected" || !activeReqIds.has(t.requirementId)) return false;
+      if (!t.nodePath || !t.fileSha) return true;
+      return fileShaByPath.get(t.nodePath) === t.fileSha;
+    });
+    const preservedManualKeys = new Set(preservedManual.map((t) => `${t.requirementId}:${t.nodeId}`));
+    const rejectedKeys = new Set(preservedRejected.map((t) => `${t.requirementId}:${t.nodeId}`));
+    const previouslyAccepted = new Map(
+      existingTraces
+        .filter((t) => !t.manual && t.status === "accepted")
+        .map((t) => [`${t.requirementId}:${t.nodeId}`, t])
+    );
+
     const ranked = pairs.map((pair) => ({ ...pair, confidence: similarity(query[pair.ri]!, passages[pair.ni]!) }))
       .filter((pair) => pair.confidence >= 0.82).sort((a, b) => b.confidence - a.confidence);
     const counts = new Map<number, number>();
-    const traces: CodeTrace[] = ranked.filter((pair) => {
+    const generated: CodeTrace[] = ranked.filter((pair) => {
+      const reqId = String(requirements[pair.ri]!._id);
+      const nodeId = candidates[pair.ni]!.node.id;
+      const key = `${reqId}:${nodeId}`;
+      if (preservedManualKeys.has(key) || rejectedKeys.has(key)) return false;
       const count = counts.get(pair.ri) || 0;
       counts.set(pair.ri, count + 1);
       return count < 2;
     }).map((pair) => {
+      const reqDoc = requirements[pair.ri]!;
       const node = candidates[pair.ni]!.node;
+      const key = `${String(reqDoc._id)}:${node.id}`;
+      const priorAccepted = previouslyAccepted.get(key);
       return {
-        requirementId: String(requirements[pair.ri]!._id), requirementName: requirements[pair.ri]!.requirementId,
+        requirementId: String(reqDoc._id), requirementName: reqDoc.requirementId,
         nodeId: node.id, nodeName: node.name, nodePath: node.path, nodeKind: node.kind, nodeLine: node.line,
         confidence: pair.confidence, evidence: pair.evidence,
-        status: "pending_review" as const, reviewedBy: null, reviewedAt: null
+        explanation: buildTraceExplanation(node, pair.evidence, pair.confidence),
+        ...(node.path && fileShaByPath.get(node.path) ? { fileSha: fileShaByPath.get(node.path)! } : {}),
+        status: priorAccepted ? ("accepted" as const) : ("pending_review" as const),
+        reviewedBy: priorAccepted?.reviewedBy ?? null,
+        reviewedAt: priorAccepted?.reviewedAt ?? null
       };
     });
+    const traces: CodeTrace[] = [...preservedManual, ...generated, ...preservedRejected];
+    const neo4jTraces = [...preservedManual, ...generated];
     const session = neo4jDriver.session();
     try {
       await session.executeWrite(async (tx) => {
-      await tx.run("MATCH (:AetherRequirement {projectId: $projectId})-[r:RELATED_TO]->(:AetherCode {projectId: $projectId}) " +
-        "WHERE r.codeTraceProjectId = $projectId DELETE r", { projectId });
         const root = await tx.run("MATCH (n:AetherCode {projectId: $projectId, kind: 'Repository'}) RETURN n.commitSha AS sha", { projectId });
         if (root.records[0]?.get("sha") !== snapshot.commitSha) throw new HttpError(409, "Code graph is out of sync");
         const matched = await tx.run("UNWIND $requirements AS row MATCH (r:AetherRequirement {projectId: $projectId, id: row.id}) " +
@@ -823,19 +870,25 @@ export async function suggestCodeTraces(projectId: string, userId: string) {
         if (matched.records[0]?.get("count").toNumber() !== requirements.length) {
           throw new HttpError(409, "Sync the approved Intent Graph before suggesting links");
         }
+        // Only clear non-manual edges so human-curated manual links survive re-runs.
         await tx.run("MATCH (:AetherRequirement {projectId: $projectId})-[r:RELATED_TO]->(:AetherCode {projectId: $projectId}) " +
-          "WHERE r.codeTraceProjectId = $projectId DELETE r", { projectId });
-        await tx.run("UNWIND $traces AS row MATCH (r:AetherRequirement {projectId: $projectId, id: row.requirementId}), " +
-          "(n:AetherCode {projectId: $projectId, id: row.nodeId}) " +
-          "CREATE (r)-[:RELATED_TO {codeTraceProjectId: $projectId, inferred: true, status: row.status, confidence: row.confidence, evidence: row.evidence}]->(n)",
-        { projectId, traces });
+          "WHERE r.codeTraceProjectId = $projectId AND coalesce(r.manual, false) = false DELETE r", { projectId });
+        if (neo4jTraces.length) {
+          await tx.run("UNWIND $traces AS row MATCH (r:AetherRequirement {projectId: $projectId, id: row.requirementId}), " +
+            "(n:AetherCode {projectId: $projectId, id: row.nodeId}) " +
+            "MERGE (r)-[rel:RELATED_TO {codeTraceProjectId: $projectId}]->(n) " +
+            "SET rel.inferred = coalesce(row.manual, false) = false AND row.status <> 'accepted', " +
+            "rel.manual = coalesce(row.manual, false), rel.status = row.status, " +
+            "rel.confidence = row.confidence, rel.evidence = row.evidence",
+          { projectId, traces: neo4jTraces });
+        }
       });
     } catch (error) {
       if (error instanceof HttpError) throw error;
       throw new HttpError(503, "Neo4j is unavailable. Trace suggestions were not saved.");
     } finally { await session.close(); }
     await GitHubConnection.updateOne({ projectId, "analysis.traceJobId": job }, { $set: { "analysis.traces": traces } });
-    return { traces, examinedRequirements: requirements.length };
+    return { traces, examinedRequirements: requirements.length, preservedRejected: preservedRejected.length, preservedManual: preservedManual.length };
   } finally {
     await GitHubConnection.updateOne({ projectId, "analysis.traceJobId": job },
       { $unset: { "analysis.traceJobId": "", "analysis.traceLeaseUntil": "" } });
@@ -958,6 +1011,156 @@ export async function codebaseGraph(projectId: string, userId: string, options: 
   } catch {
     throw new HttpError(503, "Codebase graph is unavailable or out of sync. Retry analysis.");
   } finally { await session.close(); }
+}
+
+export async function codebaseFiles(projectId: string, userId: string, search = "", language = "") {
+  await requireProjectAccess(projectId, userId);
+  const connection = await GitHubConnection.findOne({ projectId }).select("analysis.snapshot analysis.traces fullName selectedBranch").lean();
+  const snapshot = (connection?.analysis as { snapshot?: Snapshot; traces?: CodeTrace[] } | undefined)?.snapshot;
+  if (!snapshot) return { repository: connection?.fullName || "", branch: connection?.selectedBranch || "", files: [] };
+
+  const traces = (connection?.analysis as { traces?: CodeTrace[] } | undefined)?.traces || [];
+  const symbolCounts = new Map<string, number>();
+  for (const node of snapshot.nodes) {
+    if (node.path && ["Class", "Function", "Method", "Component", "APIEndpoint", "DatabaseModel"].includes(node.kind)) {
+      symbolCounts.set(node.path, (symbolCounts.get(node.path) || 0) + 1);
+    }
+  }
+  const traceCounts = new Map<string, number>();
+  for (const t of traces) {
+    if (t.nodePath && t.status !== "rejected") {
+      traceCounts.set(t.nodePath, (traceCounts.get(t.nodePath) || 0) + 1);
+    }
+  }
+  const lowerSearch = search.toLowerCase();
+  const lowerLang = language.toLowerCase();
+  const files = (snapshot.files || [])
+    .filter((f) => (!lowerSearch || f.path.toLowerCase().includes(lowerSearch)) && (!lowerLang || f.language.toLowerCase() === lowerLang))
+    .slice(0, 500)
+    .map((f) => ({
+      path: f.path,
+      language: f.language,
+      state: f.state,
+      sha: f.sha.slice(0, 8),
+      symbols: symbolCounts.get(f.path) || 0,
+      imports: f.facts?.imports?.length || 0,
+      linkedRequirements: traceCounts.get(f.path) || 0
+    }));
+  return {
+    repository: connection?.fullName || "",
+    branch: connection?.selectedBranch || "",
+    commitSha: snapshot.commitSha || "",
+    files
+  };
+}
+
+export async function codebaseSymbols(projectId: string, userId: string, search = "", kind = "", page = 1, limit = 50) {
+  await requireProjectAccess(projectId, userId);
+  const connection = await GitHubConnection.findOne({ projectId }).select("analysis.snapshot.nodes").lean();
+  const snapshot = (connection?.analysis as { snapshot?: Snapshot } | undefined)?.snapshot;
+  const symbolKinds = new Set(["Class", "Function", "Method", "Component", "APIEndpoint", "DatabaseModel"]);
+  const all = (snapshot?.nodes || []).filter((n) => symbolKinds.has(n.kind));
+  const lowerSearch = search.toLowerCase();
+  const filtered = all.filter((n) =>
+    (!kind || n.kind === kind) &&
+    (!lowerSearch || `${n.name} ${n.path}`.toLowerCase().includes(lowerSearch))
+  );
+  const safeLimit = Math.min(200, Math.max(10, limit));
+  const safePage = Math.max(1, page);
+  const items = filtered.slice((safePage - 1) * safeLimit, safePage * safeLimit);
+  return {
+    items,
+    pagination: { page: safePage, limit: safeLimit, total: filtered.length, totalPages: Math.max(1, Math.ceil(filtered.length / safeLimit)) }
+  };
+}
+
+export async function codebaseHistory(projectId: string, userId: string) {
+  await requireProjectAccess(projectId, userId);
+  const { BackgroundJob } = await import("../models/BackgroundJob.js");
+  const connection = await GitHubConnection.findOne({ projectId }).select("analysis.snapshot.commitSha analysis.snapshot.analysedAt analysis.snapshot.summary analysis.status").lean();
+  const snapshot = (connection?.analysis as { snapshot?: Snapshot } | undefined)?.snapshot;
+  const jobs = await BackgroundJob.find({ projectId, type: "codebase_analysis" }).sort({ createdAt: -1 }).limit(15).lean();
+  return {
+    current: snapshot ? { commitSha: snapshot.commitSha, analysedAt: snapshot.analysedAt, summary: snapshot.summary } : null,
+    runs: jobs.map((j) => ({ jobId: j.jobId, status: j.status, stage: j.stage, createdAt: j.createdAt, finishedAt: j.finishedAt, errorMessage: j.errorMessage }))
+  };
+}
+
+export async function addManualCodeTrace(projectId: string, userId: string, input: { requirementId: string; nodeId: string; note?: string }) {
+  await requireProjectAccess(projectId, userId, true);
+  const [connection, reqDoc] = await Promise.all([
+    GitHubConnection.findOne({ projectId }),
+    Requirement.findOne({ _id: input.requirementId, projectId }).select("requirementId").lean()
+  ]);
+  if (!connection) throw new HttpError(404, "Connect a GitHub repository first");
+  if (!reqDoc) throw new HttpError(404, "Requirement not found in this project");
+  const snapshot = connection.analysis?.snapshot as Snapshot | undefined;
+  const node = snapshot?.nodes.find((n) => n.id === input.nodeId);
+  if (!node) throw new HttpError(404, "Code symbol not found in the latest analysis");
+
+  const existing = ((connection.analysis?.traces || []) as CodeTrace[]);
+  const already = existing.find((t) => t.requirementId === input.requirementId && t.nodeId === input.nodeId);
+  const newTrace: CodeTrace = {
+    requirementId: input.requirementId,
+    requirementName: reqDoc.requirementId,
+    nodeId: node.id,
+    nodeName: node.name,
+    nodePath: node.path,
+    nodeKind: node.kind,
+    nodeLine: node.line,
+    confidence: 1,
+    evidence: [input.note?.trim() || "Manual link"],
+    explanation: `Manually linked ${reqDoc.requirementId} to ${node.kind} ${node.name}${node.path ? ` in ${node.path}` : ""}.`,
+    status: "accepted",
+    manual: true,
+    reviewedBy: userId,
+    reviewedAt: new Date().toISOString()
+  };
+  const next = already
+    ? existing.map((t) => (t.requirementId === input.requirementId && t.nodeId === input.nodeId ? newTrace : t))
+    : [newTrace, ...existing];
+
+  const session = neo4jDriver.session();
+  try {
+    await session.executeWrite(async (tx) => {
+      await tx.run(
+        "MATCH (req:AetherRequirement {projectId: $projectId, id: $requirementId}), (node:AetherCode {projectId: $projectId, id: $nodeId}) " +
+        "MERGE (req)-[r:RELATED_TO {codeTraceProjectId: $projectId}]->(node) " +
+        "SET r.inferred = false, r.status = 'accepted', r.manual = true, r.confidence = 1, r.evidence = $evidence, r.reviewedBy = $userId",
+        { projectId, requirementId: input.requirementId, nodeId: input.nodeId, evidence: newTrace.evidence, userId }
+      );
+    });
+  } catch {
+    throw new HttpError(503, "Neo4j is unavailable. Manual link was not saved.");
+  } finally {
+    await session.close();
+  }
+  await GitHubConnection.updateOne({ projectId }, { $set: { "analysis.traces": next } });
+  return { trace: newTrace, traces: next };
+}
+
+export async function removeCodeTrace(projectId: string, userId: string, requirementId: string, nodeId: string) {
+  await requireProjectAccess(projectId, userId, true);
+  const connection = await GitHubConnection.findOne({ projectId });
+  if (!connection) throw new HttpError(404, "Connect a GitHub repository first");
+  const existing = ((connection.analysis?.traces || []) as CodeTrace[]);
+  const next = existing.filter((t) => !(t.requirementId === requirementId && t.nodeId === nodeId));
+  const session = neo4jDriver.session();
+  try {
+    await session.executeWrite(async (tx) => {
+      await tx.run(
+        "MATCH (:AetherRequirement {projectId: $projectId, id: $requirementId})-[r:RELATED_TO]->(:AetherCode {projectId: $projectId, id: $nodeId}) " +
+        "WHERE r.codeTraceProjectId = $projectId DELETE r",
+        { projectId, requirementId, nodeId }
+      );
+    });
+  } catch {
+    throw new HttpError(503, "Neo4j is unavailable.");
+  } finally {
+    await session.close();
+  }
+  await GitHubConnection.updateOne({ projectId }, { $set: { "analysis.traces": next } });
+  return { removed: existing.length - next.length, traces: next };
 }
 
 

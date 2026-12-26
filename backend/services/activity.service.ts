@@ -8,9 +8,11 @@ import { GitHubConnection } from "../models/GitHub.js";
 import { DevActivity, EditorPairingCode, WorkspaceSession } from "../models/DevActivity.js";
 import { makeToken, publicUser } from "./auth.service.js";
 import { requireProjectAccess } from "./github.service.js";
+import { emitProjectEvent } from "./job.service.js";
+import { redactString } from "../utils/logger.js";
 import { HttpError } from "../utils/http-error.js";
 
-export type ActivityEventType = "created" | "modified" | "deleted" | "renamed";
+export type ActivityEventType = "created" | "modified" | "deleted" | "renamed" | "branch_changed";
 
 export type TraceLike = {
   requirementId: string;
@@ -330,6 +332,7 @@ export async function recordActivityEvents(projectId: string, userId: string, in
   repoFullName?: string | undefined;
   branch?: string | undefined;
   events: Array<{
+    eventId?: string | undefined;
     eventType: ActivityEventType;
     filePath: string;
     previousPath?: string | undefined;
@@ -370,29 +373,42 @@ export async function recordActivityEvents(projectId: string, userId: string, in
   }
 
   let ignoredCount = 0;
+  let deduplicatedCount = 0;
   const docsToInsert = [];
 
   for (const event of input.events) {
-    const filePath = normalizeRelativePath(event.filePath);
-    if (!filePath || isIgnoredActivityPath(filePath)) {
+    const filePath = event.eventType === "branch_changed"
+      ? (event.filePath.slice(0, 255) || "branch")
+      : normalizeRelativePath(event.filePath);
+    if (!filePath || (event.eventType !== "branch_changed" && isIgnoredActivityPath(filePath))) {
       ignoredCount++;
       continue;
     }
+    if (event.eventId) {
+      const exists = await DevActivity.exists({ projectId, eventId: event.eventId });
+      if (exists) {
+        deduplicatedCount++;
+        continue;
+      }
+    }
     const previousPath = event.previousPath ? normalizeRelativePath(event.previousPath) : "";
-    const hunks = (event.hunks || "").slice(0, 4000);
+    const hunks = redactString((event.hunks || "").slice(0, 4000));
     const detectedSymbols = event.changedSymbols?.length ? event.changedSymbols.slice(0, 20) : extractChangedSymbols(hunks);
-    const relatedRequirements = mapChangedFileToRequirements({
-      filePath,
-      changedSymbols: detectedSymbols,
-      diffText: hunks,
-      traces,
-      requirements: requirements.map((req) => ({ _id: req._id, requirementId: req.requirementId, description: req.description }))
-    });
+    const relatedRequirements = event.eventType === "branch_changed"
+      ? []
+      : mapChangedFileToRequirements({
+          filePath,
+          changedSymbols: detectedSymbols,
+          diffText: hunks,
+          traces,
+          requirements: requirements.map((req) => ({ _id: req._id, requirementId: req.requirementId, description: req.description }))
+        });
     const parsedTime = event.occurredAt ? new Date(event.occurredAt) : now;
     const occurredAt = Number.isNaN(parsedTime.getTime()) ? now : parsedTime;
 
     docsToInsert.push({
       projectId,
+      eventId: event.eventId || "",
       userId,
       userName,
       sessionKey: input.sessionKey || "",
@@ -413,17 +429,35 @@ export async function recordActivityEvents(projectId: string, userId: string, in
     });
   }
 
-  const inserted = docsToInsert.length ? await DevActivity.insertMany(docsToInsert) : [];
+  const inserted = docsToInsert.length ? await DevActivity.insertMany(docsToInsert, { ordered: false }).catch((err) => {
+    if (err?.insertedDocs) return err.insertedDocs;
+    throw err;
+  }) : [];
+  if (inserted.length > 0) {
+    emitProjectEvent(projectId, "activity_updated", { count: inserted.length });
+  }
   return {
     recorded: inserted.length,
     ignored: ignoredCount,
-    events: inserted.map((doc) => ({
+    deduplicated: deduplicatedCount,
+    events: inserted.map((doc: Record<string, any>) => ({
       id: String(doc._id),
       eventType: doc.eventType,
       filePath: doc.filePath,
       relatedRequirements: doc.relatedRequirements
     }))
   };
+}
+
+export async function revokeWorkspaceSession(projectId: string, userId: string, sessionId: string) {
+  await requireProjectAccess(projectId, userId, true);
+  const removed = await WorkspaceSession.findOneAndUpdate(
+    { _id: sessionId, projectId },
+    { $set: { status: "disconnected", lastHeartbeatAt: new Date() } },
+    { returnDocument: "after" }
+  ).lean();
+  if (!removed) throw new HttpError(404, "Session not found");
+  return { revoked: true, sessionId };
 }
 
 export async function getProjectActivity(projectId: string, userId: string, options: {
@@ -475,7 +509,7 @@ export async function getProjectActivity(projectId: string, userId: string, opti
 
   const files = new Set<string>();
   const impacted = new Map<string, { requirementId: string; requirementName: string; description: string; eventCount: number; files: Set<string>; lastTouchedAt: Date; matchSource: string }>();
-  const counts = { created: 0, modified: 0, deleted: 0, renamed: 0 };
+  const counts = { created: 0, modified: 0, deleted: 0, renamed: 0, branch_changed: 0 };
 
   for (const item of allEventsForSummary) {
     files.add(item.filePath);
